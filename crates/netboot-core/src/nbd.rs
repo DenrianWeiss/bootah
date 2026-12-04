@@ -1,13 +1,13 @@
 use crate::model::{Profile, Shared};
 use std::{
     io::{Read, Seek, SeekFrom},
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     path::PathBuf,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     task::{JoinHandle, JoinSet},
 };
 
@@ -38,11 +38,11 @@ pub fn port() -> Result<Option<u16>, String> {
         None => Ok(Some(10809)),
     }
 }
-fn assigned(state: &Shared, ip: Ipv4Addr, name: &str) -> Result<Profile, String> {
+fn assigned(state: &Shared, ip: IpAddr, name: &str) -> Result<Profile, String> {
     state
         .lock()
         .map_err(|e| e.to_string())?
-        .profile_for(ip)
+        .profile_for_address(ip)
         .filter(|p| p.id == name && eligible(p))
         .ok_or_else(|| "NBD export is not assigned".into())
 }
@@ -84,7 +84,7 @@ impl Export {
     fn read(
         &self,
         state: &Shared,
-        ip: Ipv4Addr,
+        ip: IpAddr,
         offset: u64,
         length: u32,
     ) -> Result<Vec<u8>, String> {
@@ -106,7 +106,7 @@ impl Export {
 async fn session(
     state: Shared,
     mut stream: TcpStream,
-    ip: Ipv4Addr,
+    ip: IpAddr,
     transfers: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<(), String> {
     stream.set_nodelay(true).map_err(err)?;
@@ -294,17 +294,22 @@ pub async fn start(
     let Some(port) = port()? else {
         return Err("Assigned NBD medium requires NBD service".into());
     };
-    let bind = state.lock().map_err(err)?.config.settings.bind_ip;
-    let listener = TcpListener::bind((bind, port)).await.map_err(err)?;
-    Ok(vec![tokio::spawn(async move {
+    let mut handles = Vec::new();
+    let mut listeners = Vec::new();
+    for address in crate::ipv6::listen_addresses(&config.settings, port) {
+        listeners.push(crate::privilege::tcp(address).await?);
+    }
+    for listener in listeners {
+    let state = state.clone();
+    handles.push(tokio::spawn(async move {
         let mut clients = JoinSet::new();
         let transfers = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         loop {
             tokio::select! {
                 connection = listener.accept() => {
                     let Ok((stream, peer)) = connection else { break; };
-                    let IpAddr::V4(ip) = peer.ip() else { continue; };
-                    if clients.len() >= 64 || !state.lock().unwrap().profile_for(ip).is_some_and(|p| eligible(&p)) { continue; }
+                    let ip = peer.ip();
+                    if clients.len() >= 64 || !state.lock().unwrap().profile_for_address(ip).is_some_and(|p| eligible(&p)) { continue; }
                     let state = state.clone();
                     let transfers = transfers.clone();
                     clients.spawn(async move {
@@ -317,5 +322,7 @@ pub async fn start(
                 _ = clients.join_next(), if !clients.is_empty() => {}
             }
         }
-    })])
+    }));
+    }
+    Ok(handles)
 }

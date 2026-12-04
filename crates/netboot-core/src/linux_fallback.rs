@@ -6,7 +6,6 @@ use crate::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -21,69 +20,6 @@ struct Entry {
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
-}
-
-fn catalog(source: &Path) -> Result<Option<Vec<(u8, u32)>>, String> {
-    let mut file = fs::File::open(source).map_err(err)?;
-    let mut descriptor = [0u8; 2048];
-    let mut sector = None;
-    for lba in 17..64u64 {
-        file.seek(SeekFrom::Start(lba * 2048)).map_err(err)?;
-        file.read_exact(&mut descriptor).map_err(err)?;
-        if descriptor[0] == 255 {
-            break;
-        }
-        if descriptor[0] == 0
-            && &descriptor[1..6] == b"CD001"
-            && descriptor[7..39].starts_with(b"EL TORITO SPECIFICATION")
-        {
-            sector = Some(u32::from_le_bytes(descriptor[71..75].try_into().unwrap()));
-            break;
-        }
-    }
-    let Some(sector) = sector else {
-        return Ok(None);
-    };
-    let mut data = [0u8; 2048];
-    file.seek(SeekFrom::Start(u64::from(sector) * 2048))
-        .map_err(err)?;
-    file.read_exact(&mut data).map_err(err)?;
-    if data[0] != 1
-        || data[30..32] != [0x55, 0xaa]
-        || data[..32]
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
-            .sum::<u32>()
-            & 0xffff
-            != 0
-    {
-        return Err("Invalid El Torito boot catalog".into());
-    }
-    let mut platform = data[1];
-    let mut remaining = 1usize;
-    let mut out = Vec::new();
-    for record in data[32..].chunks_exact(32).take(63) {
-        if record[0] == 0x90 || record[0] == 0x91 {
-            platform = record[1];
-            remaining = u16::from_le_bytes([record[2], record[3]]) as usize;
-            continue;
-        }
-        if remaining == 0 {
-            continue;
-        }
-        remaining -= 1;
-        if record[0] == 0x88 && record[1] == 0 && matches!(platform, 0 | 0xef) {
-            let lba = u32::from_le_bytes(record[8..12].try_into().unwrap());
-            if lba == 0 {
-                return Err("El Torito boot image has no extent".into());
-            }
-            out.push((platform, lba));
-        }
-    }
-    if out.is_empty() {
-        return Err("No supported BIOS/EFI El Torito boot entry".into());
-    }
-    Ok(Some(out))
 }
 
 fn path(image: &Image, config: &str, token: &str) -> Result<String, String> {
@@ -657,7 +593,7 @@ pub fn prepare(
         return Ok(None);
     }
     let boot =
-        catalog(source)?.ok_or("Linux boot config exists but ISO has no El Torito catalog")?;
+        crate::media_source::el_torito_catalog(source)?.ok_or("Linux boot config exists but ISO has no El Torito catalog")?;
     let mut found = Vec::new();
     for (platform, lba) in boot {
         let boot_image = image

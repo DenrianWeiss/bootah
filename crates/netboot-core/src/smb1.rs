@@ -696,7 +696,7 @@ pub async fn start(
     port: u16,
     config: &crate::model::Config,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
-    if !config
+    if config.settings.server_ip.is_unspecified() || !config
         .profiles
         .iter()
         .any(|p| p.kind == "windows-ris")
@@ -735,7 +735,10 @@ mod tests {
     }
     #[test]
     fn negotiate_guest_share() {
-        let state = Arc::new(Mutex::new(Store { portmap_sender: Default::default(), boot_addresses: Default::default(),
+        let state = Arc::new(Mutex::new(Store {
+            #[cfg(target_os = "ios")]
+            hidden_profiles: vec![],
+            portmap_sender: Default::default(), boot_addresses: Default::default(),
             config: Config::default(),
             events: vec![],
             path: "unused".into(),
@@ -780,7 +783,10 @@ mod tests {
         };
         let mut config = Config::default();
         config.profiles.push(profile);
-        let state = Arc::new(Mutex::new(Store { portmap_sender: Default::default(), boot_addresses: Default::default(),
+        let state = Arc::new(Mutex::new(Store {
+            #[cfg(target_os = "ios")]
+            hidden_profiles: vec![],
+            portmap_sender: Default::default(), boot_addresses: Default::default(),
             config,
             events: vec![],
             path: "unused".into(),

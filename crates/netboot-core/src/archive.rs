@@ -83,10 +83,14 @@ fn set_mode(root: &Path, name: &str, mode: u32) -> Result<(), String> {
     Ok(())
 }
 pub fn decoded(path: &Path) -> Result<Box<dyn Read>, String> {
-    let mut file = File::open(path).map_err(err)?;
+    decoded_stream(BufReader::new(File::open(path).map_err(err)?))
+}
+
+fn decoded_stream(mut file: BufReader<File>) -> Result<Box<dyn Read>, String> {
+    let start = file.stream_position().map_err(err)?;
     let mut magic = [0; 6];
     let n = file.read(&mut magic).map_err(err)?;
-    file.rewind().map_err(err)?;
+    file.seek(io::SeekFrom::Start(start)).map_err(err)?;
     if magic[..2] == [0x1f, 0x8b] {
         Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
     } else if magic == [0xfd, b'7', b'z', b'X', b'Z', 0] {
@@ -119,7 +123,7 @@ pub fn decoded(path: &Path) -> Result<Box<dyn Read>, String> {
     }
 }
 struct LegacyLz4 {
-    input: File,
+    input: BufReader<File>,
     block: io::Cursor<Vec<u8>>,
     done: bool,
 }
@@ -524,4 +528,104 @@ mod tests {
         assert!(cab_file(&cab_path, None, 2).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+pub(crate) fn visit_initrd(
+    original: &Path,
+    mut visit: impl FnMut(&str, u64, u64, &[u8]),
+) -> Result<bool, String> {
+    use std::io::SeekFrom;
+    let mut input = BufReader::new(fs::File::open(original).map_err(|e| e.to_string())?);
+    let mut total = 0;
+    for _ in 0..64 {
+        let mut byte = [0];
+        loop {
+            if input.read(&mut byte).map_err(err)? == 0 {
+                return Ok(true);
+            }
+            if byte[0] != 0 {
+                break;
+            }
+        }
+        let offset = input
+            .stream_position()
+            .map_err(|e| e.to_string())?
+            .saturating_sub(1);
+        input
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        let mut magic = [0; 6];
+        if input.read_exact(&mut magic).is_err() {
+            return Ok(false);
+        }
+        input
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        if matches!(&magic, b"070701" | b"070702") {
+            if !inspect(&mut input, &mut total, &mut visit)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        return inspect(&mut decoded_stream(input)?, &mut total, &mut visit);
+    }
+    Ok(false)
+}
+
+fn inspect(
+    input: &mut impl Read,
+    total: &mut u64,
+    visit: &mut impl FnMut(&str, u64, u64, &[u8]),
+) -> Result<bool, String> {
+    for _ in 0..100_000 {
+        let mut h = [0; 110];
+        input.read_exact(&mut h).map_err(|e| e.to_string())?;
+        if !matches!(&h[..6], b"070701" | b"070702") {
+            return Ok(false);
+        }
+        let field = |a, b| {
+            u64::from_str_radix(std::str::from_utf8(&h[a..b]).unwrap_or(""), 16)
+                .map_err(|e| e.to_string())
+        };
+        let size = field(54, 62)?;
+        let n = field(94, 102)?;
+        *total = total.checked_add(size).ok_or("Initrd archive overflow")?;
+        if n == 0 || n > 8192 || *total > 2 * 1024 * 1024 * 1024 {
+            return Ok(false);
+        }
+        let mut name = vec![0; n as usize];
+        input.read_exact(&mut name).map_err(|e| e.to_string())?;
+        let name = std::str::from_utf8(&name[..name.len() - 1])
+            .map_err(|e| e.to_string())?
+            .trim_start_matches("./");
+        if name == "TRAILER!!!" {
+            std::io::copy(
+                &mut input.take((4 - (110 + n) % 4) % 4),
+                &mut std::io::sink(),
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        std::io::copy(
+            &mut input.take((4 - (110 + n) % 4) % 4),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut prefix = [0; 64];
+        let prefix_len = size.min(64) as usize;
+        input.read_exact(&mut prefix[..prefix_len]).map_err(err)?;
+        visit(name, field(14, 22)?, size, &prefix[..prefix_len]);
+        if std::io::copy(
+            &mut input.take(size - prefix_len as u64),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| e.to_string())?
+            != size - prefix_len as u64
+        {
+            return Ok(false);
+        }
+        std::io::copy(&mut input.take((4 - size % 4) % 4), &mut std::io::sink())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(false)
 }

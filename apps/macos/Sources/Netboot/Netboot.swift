@@ -13,6 +13,9 @@ struct Machine: Codable, Identifiable, Hashable {
     var id = ""
     var mac = ""
     var ip: String?
+    var ipv6: [String]?
+    var duid: String?
+    var address: String? { ip ?? ipv6?.first }
     var name = ""
     var model = ""
     var architecture = "unknown"
@@ -123,6 +126,11 @@ struct BootDiagnostic: Codable, Hashable {
 struct NetworkSettings: Codable {
     var serverIp: String
     var bindIp: String
+    var serverIpv6: String?
+    var bindIpv6: String?
+    var ipv6Interface: UInt32?
+    var dhcpv6Enabled: Bool?
+    var dhcpv6Port: UInt16?
     var interface: String
     var bootTransport: String
     var serverMac: String
@@ -144,7 +152,7 @@ struct NetworkSettings: Codable {
 struct NetworkAddress: Codable { var ip:String; var subnet:String }
 struct NetworkInterfaceInfo: Codable, Identifiable {
     var id:String; var name:String; var mac:String; var up:Bool; var physical:Bool
-    var addresses:[NetworkAddress]; var dhcpServers:[String]; var source:String
+    var addresses:[NetworkAddress]; var ipv6Addresses:[String]?; var ipv6Index:UInt32?; var dhcpServers:[String]; var source:String
 }
 struct NetworkReport: Codable {
     var interfaces:[NetworkInterfaceInfo]; var selected:String; var address:NetworkAddress?
@@ -596,8 +604,8 @@ struct MainView: View {
                 switch server.selected {
                 case "machines":
                     Table(server.snapshot?.devices ?? [],selection:$selectedMachine) {
-                        TableColumn(L10n.tr("Device")) {d in Button(d.name.isEmpty ? (d.mac.isEmpty ? (d.ip ?? L10n.tr("IP binding")) : d.mac) : d.name) {machine=d}.buttonStyle(.plain)}
-                        TableColumn(L10n.tr("Address")) {Text($0.ip ?? $0.mac)}
+                        TableColumn(L10n.tr("Device")) {d in Button(d.name.isEmpty ? (d.mac.isEmpty ? (d.address ?? L10n.tr("IP binding")) : d.mac) : d.name) {machine=d}.buttonStyle(.plain)}
+                        TableColumn(L10n.tr("Address")) {Text($0.address ?? $0.mac)}
                         TableColumn(L10n.tr("Architecture")) {Text($0.architecture)}
                         TableColumn(L10n.tr("Observed model")) {Text($0.model.isEmpty ? "—" : $0.model)}
                         TableColumn(L10n.tr("Boot image")) {d in
@@ -796,12 +804,15 @@ struct MachineEditor: View {
             Form {
                 Text(L10n.tr("Enter a MAC or IP address")).foregroundStyle(.secondary)
                 TextField("MAC",text:$machine.mac)
-                TextField("IP",text:Binding(get:{machine.ip ?? ""},set:{machine.ip=$0.isEmpty ? nil : $0}))
+                TextField("IP",text:Binding(get:{machine.address ?? ""},set:{
+                    if $0.contains(":") {machine.ip=nil;machine.ipv6=[$0]}
+                    else {machine.ip=$0.isEmpty ? nil : $0;machine.ipv6=[]}
+                }))
                 TextField(L10n.tr("Name"),text:$machine.name)
                 TextField(L10n.tr("Model"),text:$machine.model)
                 Picker(L10n.tr("Boot image"),selection:$machine.profileId) {Text(L10n.tr("Assign by architecture")).tag(nil as String?);ForEach(server.snapshot?.profiles ?? []) {Text($0.name).tag(Optional($0.id))}}
             }.formStyle(.grouped)
-            HStack {if !machine.id.isEmpty {Button(L10n.tr("Delete"),role:.destructive) {Task {if await server.send("api/devices/\(machine.id)",[String:String](),method:"DELETE"){dismiss()}}}};Spacer();Button(L10n.tr("Cancel")){dismiss()};Button(L10n.tr("Save")){guard !machine.mac.trimmingCharacters(in:.whitespaces).isEmpty || !(machine.ip ?? "").trimmingCharacters(in:.whitespaces).isEmpty else {server.error=L10n.tr("Enter a MAC or IP address");return};Task {if await server.send("api/devices",machine){dismiss()}}}.keyboardShortcut(.defaultAction)}.padding()
+            HStack {if !machine.id.isEmpty {Button(L10n.tr("Delete"),role:.destructive) {Task {if await server.send("api/devices/\(machine.id)",[String:String](),method:"DELETE"){dismiss()}}}};Spacer();Button(L10n.tr("Cancel")){dismiss()};Button(L10n.tr("Save")){guard !machine.mac.trimmingCharacters(in:.whitespaces).isEmpty || !(machine.address ?? "").trimmingCharacters(in:.whitespaces).isEmpty else {server.error=L10n.tr("Enter a MAC or IP address");return};Task {if await server.send("api/devices",machine){dismiss()}}}.keyboardShortcut(.defaultAction)}.padding()
         }.frame(width:480,height:360)
     }
 }
@@ -830,7 +841,7 @@ struct ImageEditor:View {
                     TextField(L10n.tr("Name"),text:$image.name)
                     if let media=image.media,!media.isEmpty {LabeledContent(L10n.tr("Image file")){Text(media).textSelection(.enabled)}}
                 }
-                if (parameterInfo?.editable ?? (!existing && image.kind != "windows-pe-iso")) && (image.kind != "windows-pe-iso" || secureEnabled) {
+                if (parameterInfo?.editable ?? (!existing && !["windows-pe-iso","windows-nt5-pe"].contains(image.kind))) && (image.kind != "windows-pe-iso" || secureEnabled) {
                 Section(L10n.tr("Boot parameters")) {
                     TextField(L10n.tr(image.kind == "linux" ? "Kernel command line" : "Boot parameters"),text:$image.arguments,axis:.vertical).lineLimit(3...6)
                     if image.kind == "windows" {Text(L10n.tr("Windows options: bootlog=on sos=on; use entry={GUID} for multiple boot entries." )).font(.caption)}
@@ -860,7 +871,7 @@ struct ImageEditor:View {
                 }
                 DisclosureGroup(L10n.tr("Advanced settings")) {
                     TextField(L10n.tr("Architecture"),text:$image.architecture).disabled(secured)
-                    Picker(L10n.tr("Type"),selection:$image.kind){ForEach(["linux","bsd","windows","windows-pe-iso","windows-ris","fit","raw","solaris"],id:\.self){Text($0).tag($0)}}.disabled(secured)
+                    Picker(L10n.tr("Type"),selection:$image.kind){ForEach(["linux","bsd","windows","windows-pe-iso","windows-nt5-pe","windows-ris","fit","raw","solaris"],id:\.self){Text($0 == "windows-nt5-pe" ? L10n.tr("Windows XP PE") : $0).tag($0)}}.disabled(secured)
                     HStack {
                         TextField(L10n.tr("Directory"),text:$image.root)
                         Button(L10n.tr("Choose")){let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;if panel.runModal() == .OK {image.root=panel.url?.path ?? image.root}}
@@ -913,6 +924,11 @@ struct NetworkEditor:View {
             i.addresses.isEmpty ? [NetworkChoice(interface:i,address:nil)] : i.addresses.map{NetworkChoice(interface:i,address:$0)}
         }
     }
+    var activeInterfaces:[NetworkInterfaceInfo] {
+        (server.snapshot?.network?.interfaces ?? []).filter { $0.up }
+    }
+    var ipv4Addresses:[String] { Array(Set(activeInterfaces.flatMap { $0.addresses.map(\.ip) })).sorted() }
+    var ipv6Addresses:[String] { Array(Set(activeInterfaces.flatMap { $0.ipv6Addresses ?? [] })).sorted() }
     var body:some View {
         VStack {
             Form {
@@ -931,8 +947,24 @@ struct NetworkEditor:View {
                     }
                 }
                 }
-                TextField(L10n.tr("Server IPv4"),text:$settings.serverIp)
-                TextField(L10n.tr("Listen IPv4"),text:$settings.bindIp)
+                if !ipv4Addresses.isEmpty {
+                    Picker(L10n.tr("Server IPv4"),selection:$settings.serverIp) {
+                        Text(L10n.tr("None")).tag("0.0.0.0")
+                        ForEach(ipv4Addresses,id: \.self) { Text($0).tag($0) }
+                    }.onChange(of:settings.serverIp) { _, ip in
+                        if let adapter=activeInterfaces.first(where:{$0.addresses.contains(where:{$0.ip==ip})}),
+                           let address=adapter.addresses.first(where:{$0.ip==ip}) {
+                            settings.interface=adapter.id;settings.serverMac=adapter.mac;settings.subnet=address.subnet
+                        }
+                    }
+                }
+                if !ipv6Addresses.isEmpty {
+                    Picker(L10n.tr("Server IPv6"),selection:Binding(get:{settings.serverIpv6 ?? ""},set:{settings.serverIpv6=$0.isEmpty ? nil : $0})) {
+                        Text(L10n.tr("None")).tag("")
+                        ForEach(ipv6Addresses,id: \.self) { Text($0).tag($0) }
+                    }
+                    Toggle(L10n.tr("IPv6 boot discovery"),isOn:Binding(get:{settings.dhcpv6Enabled ?? false},set:{settings.dhcpv6Enabled=$0}))
+                }
                 TextField(L10n.tr("Pool start"),text:$settings.poolStart)
                 TextField(L10n.tr("Pool end"),text:$settings.poolEnd)
                 TextField(L10n.tr("Subnet mask"),text:$settings.subnet)
@@ -944,6 +976,13 @@ struct NetworkEditor:View {
                 manualModes.disabled(settings.dhcpAuto)
             }.formStyle(.grouped)
             HStack {Spacer();Button(L10n.tr("Cancel")){dismiss()};Button(L10n.tr("Save")){Task {
+                if ipv4Addresses.isEmpty {settings.serverIp="0.0.0.0"}
+                settings.bindIp=settings.serverIp
+                settings.bindIpv6=nil
+                if ipv6Addresses.isEmpty {settings.serverIpv6=nil}
+                if settings.serverIpv6 == nil {settings.dhcpv6Enabled=false}
+                settings.ipv6Interface=activeInterfaces.first(where:{($0.ipv6Addresses ?? []).contains(settings.serverIpv6 ?? "")})?.ipv6Index
+                if settings.serverIp == "0.0.0.0" {settings.dhcpAuto=false;settings.dhcpEnabled=false;settings.proxyDhcpEnabled=false;settings.ethernetEnabled=false}
                 if settings.dhcpAuto { settings.dhcpEnabled=false;settings.proxyDhcpEnabled=false }
                 if await server.send("api/settings",settings,method:"PUT"){await server.detectNetwork();dismiss()}
             }}.keyboardShortcut(.defaultAction)}.padding()

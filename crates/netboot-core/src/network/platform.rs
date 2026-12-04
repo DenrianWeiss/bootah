@@ -33,6 +33,14 @@ pub fn interfaces() -> Result<Vec<Interface>, String> {
                     subnet: Ipv4Addr::from(mask.sin_addr.s_addr.to_ne_bytes()),
                 });
             }
+            if family == libc::AF_INET6 {
+                let addr = unsafe { &*i.ifa_addr.cast::<libc::sockaddr_in6>() };
+                let ip = std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr);
+                if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() {
+                    entry.ipv6_addresses.push(ip);
+                    entry.ipv6_index = unsafe { libc::if_nametoindex(i.ifa_name) };
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if family == libc::AF_PACKET {
                 let addr = unsafe { &*i.ifa_addr.cast::<libc::sockaddr_ll>() };
@@ -74,6 +82,7 @@ pub fn interfaces() -> Result<Vec<Interface>, String> {
                 entry.mac.clear();
             }
         }
+        entry.addresses.retain(|a| !a.ip.is_loopback() && !a.ip.is_unspecified() && !a.ip.is_multicast());
         entry.addresses.sort_by_key(|a| a.ip);
         entry.addresses.dedup();
         #[cfg(target_os = "macos")]
@@ -277,7 +286,7 @@ pub fn interfaces() -> Result<Vec<Interface>, String> {
         loop {
             buffer = vec![0; (size as usize).div_ceil(8)];
             let code = GetAdaptersAddresses(
-                AF_INET as u32,
+                AF_UNSPEC as u32,
                 GAA_FLAG_INCLUDE_PREFIX,
                 std::ptr::null(),
                 buffer.as_mut_ptr().cast(),
@@ -328,14 +337,26 @@ pub fn interfaces() -> Result<Vec<Interface>, String> {
                 if !a.Address.lpSockaddr.is_null() && (*a.Address.lpSockaddr).sa_family == AF_INET {
                     let v4 = &*a.Address.lpSockaddr.cast::<SOCKADDR_IN>();
                     let prefix = a.OnLinkPrefixLength.min(32);
+                    let ip = Ipv4Addr::from(v4.sin_addr.S_un.S_addr.to_ne_bytes());
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
                     entry.addresses.push(Address {
-                        ip: Ipv4Addr::from(v4.sin_addr.S_un.S_addr.to_ne_bytes()),
+                        ip,
                         subnet: Ipv4Addr::from(if prefix == 0 {
                             0
                         } else {
                             u32::MAX << (32 - prefix)
                         }),
                     });
+                    }
+                }
+                if !a.Address.lpSockaddr.is_null()
+                    && (*a.Address.lpSockaddr).sa_family == windows_sys::Win32::Networking::WinSock::AF_INET6 {
+                    let v6 = &*a.Address.lpSockaddr.cast::<windows_sys::Win32::Networking::WinSock::SOCKADDR_IN6>();
+                    let ip = std::net::Ipv6Addr::from(v6.sin6_addr.u.Byte);
+                    if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() {
+                        entry.ipv6_addresses.push(ip);
+                        entry.ipv6_index = i.Ipv6IfIndex;
+                    }
                 }
                 addr = a.Next;
             }

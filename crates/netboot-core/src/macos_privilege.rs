@@ -374,12 +374,12 @@ pub(crate) fn transfer(stream: &UnixStream, fd: Option<i32>) -> Result<Option<Ow
         Ok(Some(fd))
     }
 }
-fn allowed_address(kind: &str, address: &str) -> Result<std::net::SocketAddrV4, String> {
-    let address: std::net::SocketAddrV4 = address
+fn allowed_address(kind: &str, address: &str) -> Result<std::net::SocketAddr, String> {
+    let address: std::net::SocketAddr = address
         .parse()
         .map_err(|_| "Invalid network helper address")?;
     let allowed = match kind {
-        "udp" => matches!(address.port(), 67 | 69 | 111 | 4011),
+        "udp" => matches!(address.port(), 67 | 69 | 111 | 4011) || (address.is_ipv6() && address.port() == 547),
         "tcp" => matches!(address.port(), 80 | 111 | 139 | 445),
         _ => false,
     };
@@ -410,11 +410,11 @@ pub(crate) fn serve_authenticated(stream: UnixStream) -> Result<(), String> {
         kind @ ("udp" | "tcp") => {
             let address = allowed_address(kind, &request.address)?;
             let fd: OwnedFd = if kind == "udp" {
-                std::net::UdpSocket::bind(address)
+                crate::ipv6::bind_udp(address)
                     .map_err(|e| e.to_string())?
                     .into()
             } else {
-                std::net::TcpListener::bind(address)
+                crate::ipv6::bind_tcp(address)
                     .map_err(|e| e.to_string())?
                     .into()
             };
@@ -582,7 +582,9 @@ mod tests {
         assert!(write_message(&a, 2, &vec![0; LIMIT + 1]).is_err());
         assert!(allowed_address("udp", "127.0.0.1:69").is_ok());
         assert!(allowed_address("tcp", "127.0.0.1:22").is_err());
-        assert!(allowed_address("udp", "[::1]:69").is_err());
+        assert!(allowed_address("udp", "[::1]:69").is_ok());
+        assert!(allowed_address("udp", "[::1]:547").is_ok());
+        assert!(allowed_address("udp", "127.0.0.1:547").is_err());
     }
     #[test]
     fn descriptor_transfer_and_peer_identity() {

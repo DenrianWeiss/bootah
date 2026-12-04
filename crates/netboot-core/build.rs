@@ -6,7 +6,7 @@ fn main() {
     for name in ["core", "tui"] {
     let version = versions[name]["display"].as_str().expect("display version");
     let components: Vec<_> = version.split('.').collect();
-    assert!(components.len() == 3 && components.iter().all(|s| !s.is_empty() && (s.len() == 1 || !s.starts_with('0')) && s.parse::<u16>().is_ok_and(|n| n < 65535)), "invalid core display version");
+    assert!((2..=3).contains(&components.len()) && components.iter().all(|s| !s.is_empty() && (s.len() == 1 || !s.starts_with('0')) && s.parse::<u16>().is_ok_and(|n| n < 65535)), "invalid core display version");
     let build = versions[name]["build"].as_u64().filter(|n| (1..=65534).contains(n)).expect("invalid build version");
     println!("cargo:rustc-env=BOOTAH_{}_VERSION={version}", name.to_uppercase());
     println!("cargo:rustc-env=BOOTAH_{}_BUILD={build}", name.to_uppercase());

@@ -50,8 +50,13 @@ pub fn prepare(p: &mut Profile) -> Result<(), String> {
 pub fn script(p: &Profile, settings: &Settings, auto: Option<&AutoConfig>) -> String {
     let dir = directory(p).unwrap_or_default();
     let http = crate::boot::http_root(settings,p);
-    let base = if settings.boot_transport == "tftp" { format!("tftp://{}",settings.server_ip) } else { http.clone() };
-    let mut script = "#!ipxe\nshow efi/SecureBoot\nshow efi/SetupMode\nisset ${netX/ip} || dhcp\n".to_string();
+    let base = if settings.boot_transport == "tftp" { format!("tftp://{}",settings.server_host()) } else { http.clone() };
+    let mut script = "#!ipxe\nshow efi/SecureBoot\nshow efi/SetupMode\n".to_string();
+    if settings.prefer_ipv6 || settings.server_ip.is_unspecified() {
+        script.push_str("isset ${netX/ip6} || ifconf --configurator ipv6\n");
+    } else {
+        script.push_str("isset ${netX/ip} || dhcp\n");
+    }
     if p.kind == "linux" {
         let args = crate::automation::arguments(p,settings,auto);
         let mut words: Vec<_> = args.split_whitespace().collect();

@@ -63,7 +63,7 @@ pub fn prepare(source: &Path, root: &Path, id: &str) -> Result<Option<ImportResu
 pub fn ipxe(profile: &Profile, settings: &Settings) -> String {
     let base = format!(
         "http://{}:{}/boot/{}",
-        settings.server_ip, settings.http_port, profile.id
+        settings.server_host(), settings.http_port, profile.id
     );
     let arguments = crate::boot::render_arguments(profile, settings);
     format!(

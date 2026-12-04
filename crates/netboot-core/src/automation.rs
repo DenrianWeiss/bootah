@@ -117,7 +117,7 @@ pub fn file(store: &Store, token: &str) -> PathBuf {
 pub fn url(settings: &Settings, auto: &AutoConfig) -> String {
     format!(
         "http://{}:{}/auto/{}/",
-        settings.server_ip, settings.http_port, auto.token
+        settings.server_host(), settings.http_port, auto.token
     )
 }
 

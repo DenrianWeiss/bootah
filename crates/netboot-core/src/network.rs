@@ -2,6 +2,34 @@ use crate::model::{Settings, now};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 mod platform;
+pub use platform::interfaces;
+
+#[cfg(target_os = "ios")]
+pub(crate) fn bind_udp_interface(socket: &tokio::net::UdpSocket, ip: Ipv4Addr) -> Result<(), String> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    let interface = platform::interfaces()?
+        .into_iter()
+        .find(|interface| interface.up && interface.addresses.iter().any(|address| address.ip == ip))
+        .ok_or_else(|| format!("No active network interface for {ip}"))?;
+    let name = CString::new(interface.name).map_err(|error| error.to_string())?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&raw const index).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Address {
@@ -16,6 +44,10 @@ pub struct Interface {
     pub up: bool,
     pub physical: bool,
     pub addresses: Vec<Address>,
+    #[serde(default)]
+    pub ipv6_addresses: Vec<std::net::Ipv6Addr>,
+    #[serde(default)]
+    pub ipv6_index: u32,
     pub dhcp_servers: Vec<Ipv4Addr>,
     pub source: String,
 }

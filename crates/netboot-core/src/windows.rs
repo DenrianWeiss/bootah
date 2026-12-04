@@ -1,3 +1,6 @@
+mod nt5_iso;
+mod nt5_network;
+mod nt5_wim;
 use crate::{media::ImportResult, media_source::Image, model::Profile};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -162,7 +165,7 @@ pub fn prepare(source: &Path, root: &Path, id: &str) -> Result<Option<ImportResu
         if legacy_setup(&image) {
             return prepare_ris(source, root, id, &image).map(Some);
         }
-        return Ok(None);
+        return prepare_nt5_pe(source, root, id, &image);
     };
     if crate::efi::find_in_image(&image, "ia64").is_some() {
         return Err(
@@ -281,6 +284,224 @@ pub fn prepare(source: &Path, root: &Path, id: &str) -> Result<Option<ImportResu
             .into(),
             notes: warnings.join("; "),
             boot_evidence: None,
+        }],
+        warnings,
+    }))
+}
+
+fn ramdisk_path(config: &str) -> Option<String> {
+    let mut setup = false;
+    let mut ramdisk = false;
+    let mut path = None;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            setup = line.eq_ignore_ascii_case("[SetupData]");
+        } else if setup && let Some((key, value)) = line.split_once('=') {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            if key.trim().eq_ignore_ascii_case("BootDevice") {
+                ramdisk = value.eq_ignore_ascii_case("ramdisk(0)");
+            } else if key.trim().eq_ignore_ascii_case("OsLoadOptions") {
+                let options = value.to_ascii_lowercase();
+                if options.split_ascii_whitespace().any(|s| s == "/minint") {
+                    for (start, _) in options.match_indices("/rdpath=") {
+                        if start > 0 && !options.as_bytes()[start - 1].is_ascii_whitespace() {
+                            continue;
+                        }
+                        let rest = &value[start + 8..];
+                        let target = if let Some(quoted) = rest.strip_prefix('"') {
+                            quoted.split_once('"')?.0
+                        } else {
+                            rest.split_ascii_whitespace().next()?
+                        };
+                        let target = target.trim_start_matches(['/', '\\']).replace('\\', "/");
+                        if crate::media_source::valid(&target) {
+                            path = Some(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ramdisk.then_some(path).flatten()
+}
+
+fn prepare_nt5_pe(
+    source: &Path,
+    root: &Path,
+    id: &str,
+    image: &Image,
+) -> Result<Option<ImportResult>, String> {
+    fn parent(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+    let loader_dirs: std::collections::BTreeSet<_> = image
+        .entries()
+        .iter()
+        .filter_map(|(path, entry)| {
+            let name = path.rsplit('/').next()?;
+            if entry.is_dir || !name.eq_ignore_ascii_case("setupldr.bin") {
+                return None;
+            }
+            if !x86_nt_loader(image, path) {
+                return None;
+            }
+            let dir = parent(path);
+            let detect = if dir.is_empty() {
+                "ntdetect.com".into()
+            } else {
+                format!("{dir}/ntdetect.com")
+            };
+            image.find(&detect).or_else(|| image.find("ntdetect.com"))?;
+            Some(dir)
+        })
+        .collect();
+    if loader_dirs.is_empty() {
+        return unsupported_nt5_wim(image);
+    }
+    let mut budget = 4 * 1024 * 1024;
+    let mut configs = image
+        .entries()
+        .iter()
+        .filter(|(name, entry)| {
+            !entry.is_dir
+                && entry.size > 0
+                && entry.size <= 64 * 1024
+                && (!name.contains('/') || loader_dirs.contains(parent(name)))
+        })
+        .collect::<Vec<_>>();
+    configs.sort_by_key(|(_, entry)| entry.size);
+    let mut found = None;
+    for (config, entry) in configs {
+        if entry.size > budget {
+            break;
+        }
+        budget -= entry.size;
+        let bytes = image.read(config, 64 * 1024)?;
+        let text = if let Some(utf16) = bytes.strip_prefix(&[0xff, 0xfe]) {
+            String::from_utf16_lossy(
+                &utf16
+                    .chunks_exact(2)
+                    .map(|w| u16::from_le_bytes([w[0], w[1]]))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+                .into_owned()
+        };
+        let Some(target) = ramdisk_path(&text) else {
+            continue;
+        };
+        let Some(target) = image.find(&target) else {
+            continue;
+        };
+        if image.entries()[target].is_dir {
+            continue;
+        }
+        let header = image.read_range(target, 0, 64 * 1024)?;
+        if header.starts_with(b"MSWIM\0\0\0") {
+            return Err(UNSUPPORTED_NT5_WIM.into());
+        }
+        let is_iso = header.get(16 * 2048..16 * 2048 + 6) == Some(b"\x01CD001");
+        let is_packed_iso = header.get(28..30) == Some(&[1, 0])
+            && header.starts_with(b"MSCF")
+            && cab::Cabinet::new(std::io::Cursor::new(&header))
+                .ok()
+                .is_some_and(|cab| {
+                    cab.folder_entries()
+                        .flat_map(|folder| folder.file_entries())
+                        .any(|entry| {
+                            entry.name().to_ascii_lowercase().ends_with(".iso")
+                                && entry.uncompressed_size() >= 17 * 2048
+                        })
+                });
+        if !is_iso && !is_packed_iso {
+            continue;
+        }
+        found = Some((config, target));
+        break;
+    }
+    let Some((config, target)) = found else {
+        return unsupported_nt5_wim(image);
+    };
+    finish_nt5(source, root, id, image, config, target)
+}
+
+const UNSUPPORTED_NT5_WIM: &str = "WIM-packed Windows XP PE images are unsupported";
+
+fn unsupported_nt5_wim(image: &Image) -> Result<Option<ImportResult>, String> {
+    if nt5_wim::discover(image)? {
+        return Err(UNSUPPORTED_NT5_WIM.into());
+    }
+    Ok(None)
+}
+
+fn x86_nt_loader(image: &Image, path: &str) -> bool {
+    image.read_range(path, 0, 64 * 1024).is_ok_and(|loader| {
+        loader.windows(2).enumerate().any(|(offset, mz)| {
+            mz == b"MZ" && crate::efi::pe_machine(&loader[offset..]) == Some(0x014c)
+        })
+    })
+}
+
+fn finish_nt5(
+    source: &Path,
+    root: &Path,
+    id: &str,
+    image: &Image,
+    config: &str,
+    target: &str,
+) -> Result<Option<ImportResult>, String> {
+    if !crate::media_source::el_torito_catalog(source)?
+        .is_some_and(|entries| entries.iter().any(|(platform, _)| *platform == 0))
+    {
+        return Ok(None);
+    }
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let bootstrap = "undionly.kpxe";
+    let asset =
+        crate::media::asset(bootstrap).ok_or("Missing BIOS PXE bootstrap: undionly.kpxe")?;
+    fs::copy(asset, root.join(bootstrap)).map_err(|e| e.to_string())?;
+    let prepared = nt5_network::derive(image, target, root);
+    let (note, warnings) = match prepared {
+        Ok(note) => (note, Vec::new()),
+        Err(reason) => {
+            let message = format!("XP PE network preparation skipped: {reason}");
+            (message.clone(), vec![message])
+        }
+    };
+    Ok(Some(ImportResult {
+        profiles: vec![Profile {
+            id: id.into(),
+            name: source
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            system_id: "windowsxp".into(),
+            system_name: "Windows XP PE".into(),
+            architecture: "x86".into(),
+            kind: "windows-nt5-pe".into(),
+            root: root.into(),
+            boot_files: BTreeMap::from([("x86-bios".into(), bootstrap.into())]),
+            kernel: "media.iso".into(),
+            initrd: target.into(),
+            dtb: String::new(),
+            arguments: String::new(),
+            media: source.to_string_lossy().into(),
+            status: if warnings.is_empty() { "prepared" } else { "needs-attention" }.into(),
+            notes: note,
+            secure_boot: None,
+            boot_evidence: Some(crate::model::BootEvidence {
+                config: config.to_owned(),
+                initrd: target.into(),
+                verification: "detected".into(),
+                ..Default::default()
+            }),
         }],
         warnings,
     }))
@@ -548,10 +769,14 @@ fn setup_source(image: &Image) -> Option<(&str, &str)> {
 
 pub(crate) fn smb_setup_script(
     profile: &Profile,
-    server: std::net::Ipv4Addr,
+    server: impl Into<std::net::IpAddr>,
     username: &str,
     password: &str,
 ) -> Result<String, String> {
+    let server = match server.into() {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("{}.ipv6-literal.net", ip.to_string().replace(':', "-")),
+    };
     for value in [&profile.id, username, password] {
         if value.is_empty()
             || !value
@@ -669,6 +894,14 @@ fn wim_architecture(image: &Image, name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_nt5_ramdisk_path_only_from_pe_setup_data() {
+        let config = "[SetupData]\r\nBootDevice=\"ramdisk(0)\"\r\nOsLoadOptions=\"/MININT /RDPATH=\\Custom\\Boot.IS_\"";
+        assert_eq!(ramdisk_path(config).as_deref(), Some("Custom/Boot.IS_"));
+        assert!(ramdisk_path(&config.replace("SetupData", "Unattended")).is_none());
+        assert!(ramdisk_path(&config.replace("/MININT", "")).is_none());
+        assert!(ramdisk_path(&config.replace("Custom", "..")).is_none());
+    }
     #[test]
     fn smb_setup_rejects_command_injection_before_reading_media() {
         let profile: Profile = serde_json::from_value(serde_json::json!({

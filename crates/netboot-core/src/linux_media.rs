@@ -308,6 +308,7 @@ pub fn prepare(
             .find("boot/grub/grub.cfg")
             .and_then(|p| image.read(p, 65536).ok())
             .is_some_and(|b| String::from_utf8_lossy(&b).contains("aosc-livekit:CDLABEL="));
+    let kiwi = crate::kiwi::installer(&image);
     let nixos_iso = nixos_iso_default(&image);
     let mut release_args = String::new();
     let mut unsigned_repository = false;
@@ -471,6 +472,10 @@ pub fn prepare(
                     "ip=dhcp modules=loop,squashfs alpine_repo={{base}}/apks modloop={{base}}/boot/modloop-{flavor}"
                 ),
             )
+        } else if let Some(install) = &kiwi
+            && name == &install.kernel
+        {
+            ("kiwi-oem", image.find(&install.initrd), "rd.neednet=1".into())
         } else if (image.find("content").is_some() || image.find("media.1/media").is_some())
             && lower.contains("/loader/")
             && base == "linux"
@@ -592,7 +597,7 @@ pub fn prepare(
     }
     if linux_compat {
         candidates.retain(|(family, kernel, _, _)| {
-            (matches!(*family, "debian-cd" | "anaconda" | "aosc-livekit")
+            (matches!(*family, "debian-cd" | "anaconda" | "aosc-livekit" | "kiwi-oem")
                 || (*family == "casper" && kylin_desktop))
                 && !kernel.contains("/gtk/")
         });
@@ -607,7 +612,10 @@ pub fn prepare(
     let mut profiles = Vec::new();
     let mut warnings = Vec::new();
     for (index, (family, kernel, initrd, mut arguments)) in candidates.into_iter().enumerate() {
-        let original = if family == "nixos-iso" {
+        let kiwi_entry = kiwi.as_ref().filter(|_| family == "kiwi-oem");
+        let original = if let Some(entry) = kiwi_entry {
+            Some((entry.config.clone(), entry.arguments.clone()))
+        } else if family == "nixos-iso" {
             Some(("isolinux/isolinux.cfg".into(), arguments.clone()))
         } else if family == "live-boot"
             && clonezilla
@@ -635,7 +643,7 @@ pub fn prepare(
             .unwrap_or("unknown")
             .to_string();
         let automatic_compat = !linux_compat
-            && matches!(family, "debian-cd" | "aosc-livekit")
+            && matches!(family, "debian-cd" | "aosc-livekit" | "kiwi-oem")
             && crate::linux_compat::supported(&architecture);
         let linux_compat = linux_compat || automatic_compat;
         let mut note = format!("Detected {family}; original ISO retained, files served on demand.");
@@ -701,7 +709,7 @@ pub fn prepare(
                 fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
                 let original = cache.join("original-initrd");
                 image.materialize(&initrd, &original)?;
-                let supported = crate::casper_nfs::supported(&original, &cache);
+                let supported = crate::casper_nfs::supported(&original);
                 let _ = fs::remove_dir_all(&cache);
                 if supported.unwrap_or(false) {
                     arguments = nfs_arguments;
@@ -717,6 +725,7 @@ pub fn prepare(
             let output_name = format!("bootah-compat-initrd-{index}");
             let output = root.join(&output_name);
             match family {
+                "kiwi-oem" => crate::kiwi::prepare(&original, &output, &cache, &architecture)?,
                 "debian-cd" => crate::debian_compat::prepare(
                     &image,
                     &original,
@@ -800,7 +809,7 @@ pub fn prepare(
         }
         let source_kind = if linux_compat {
             "nbd"
-        } else if matches!(family, "aosc-livekit" | "debian-cd" | "nixos-iso") {
+        } else if matches!(family, "aosc-livekit" | "debian-cd" | "nixos-iso" | "kiwi-oem") {
             "local-media"
         } else if arguments.contains("nfsroot={server}:/{profile}") {
             "nfs-tree"
@@ -882,7 +891,7 @@ pub fn prepare(
             arguments,
             media: source.display().to_string(),
             status: if no_boot_files
-                || (matches!(family, "debian-cd" | "aosc-livekit" | "nixos-iso") && !linux_compat)
+                || (matches!(family, "debian-cd" | "aosc-livekit" | "nixos-iso" | "kiwi-oem") && !linux_compat)
                 || (family == "anaconda" && (!anaconda_stage2 || !anaconda_repository))
                 || (family == "debian-netboot" && unsigned_repository && !trusted_repository)
             {
@@ -897,9 +906,10 @@ pub fn prepare(
                     .as_ref()
                     .map(|(config, _)| config.clone())
                     .unwrap_or_else(|| "family layout".into()),
-                entry: original
-                    .as_ref()
-                    .map(|(config, _)| crate::linux_fallback::default_title(&image, config))
+                entry: kiwi_entry.map(|entry| entry.title.clone())
+                    .or_else(|| original.as_ref().map(|(config, _)| {
+                        crate::linux_fallback::default_title(&image, config)
+                    }))
                     .unwrap_or_else(|| family.into()),
                 kernel,
                 initrd,

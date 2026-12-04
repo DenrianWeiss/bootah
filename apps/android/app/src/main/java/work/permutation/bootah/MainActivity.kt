@@ -16,7 +16,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var layout: LinearLayout
-    private lateinit var logToolbar: LinearLayout
+    private lateinit var pageBar: LinearLayout
+    private lateinit var refreshButton: ImageButton
     private lateinit var contentScroll: ScrollView
     private lateinit var content: LinearLayout
     private lateinit var state: TextView
@@ -25,7 +26,7 @@ class MainActivity : Activity() {
     private val automationCapabilities=mutableMapOf<String,List<String>>()
     private val capabilitySignatures=mutableMapOf<String,String>()
     private val capabilityRequests=mutableSetOf<String>()
-    private var page = "Devices"
+    private var page = "Services"
     private var selectedDeviceId:String?=null
     private var selectedProfileId:String?=null
     private var deletingSelection=false
@@ -81,34 +82,36 @@ class MainActivity : Activity() {
         val header=LinearLayout(this).apply{gravity=android.view.Gravity.CENTER_VERTICAL;setPadding(padding,dp(12),padding,dp(12))}
         header.addView(TextView(this).apply {text="Bootah";textSize=22f;setTextColor(ink);setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
         state=TextView(this).apply{textSize=11f;setTextColor(muted);isSingleLine=true;ellipsize=android.text.TextUtils.TruncateAt.END;includeFontPadding=false;gravity=android.view.Gravity.CENTER_VERTICAL;setPadding(padding,0,padding,0)}
-        val settingsButton=ImageButton(this).apply {
-            setImageResource(R.drawable.ic_settings)
+        fun toolbarButton(label:String, icon:Int, action:()->Unit)=ImageButton(this).apply {
+            setImageResource(icon)
             imageTintList=android.content.res.ColorStateList.valueOf(ink)
             val backgroundValue=android.util.TypedValue()
             theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless,backgroundValue,true)
             setBackgroundResource(backgroundValue.resourceId)
-            contentDescription=tr("Settings");tooltipText=contentDescription
+            contentDescription=tr(label);tooltipText=contentDescription
             scaleType=ImageView.ScaleType.CENTER_INSIDE;setPadding(dp(12),dp(12),dp(12),dp(12))
-            setOnClickListener{settings()}
+            setOnClickListener{action()}
         }
+        refreshButton=toolbarButton("Refresh",R.drawable.ic_refresh){refresh()}
+        header.addView(refreshButton,LinearLayout.LayoutParams(dp(48),dp(48)))
+        val settingsButton=toolbarButton("Settings",R.drawable.ic_settings){settings()}
         header.addView(settingsButton,LinearLayout.LayoutParams(dp(48),dp(48)));layout.addView(header)
         val bar=LinearLayout(this).apply{gravity=android.view.Gravity.CENTER_VERTICAL;setPadding(padding,dp(12),padding,dp(12))}
         heading=TextView(this).apply{textSize=30f;setTextColor(ink);setTypeface(null,Typeface.BOLD)};bar.addView(heading,LinearLayout.LayoutParams(0,-2,1f))
         toggle=button(tr("Start"),primary=true) {if(snapshot.length()==0){startAfterDetection=true;if(localCore())startForegroundService(Intent(this,CoreService::class.java))}else if(snapshot.optBoolean("running")) request("/api/service/stop","POST",JSONObject()){refresh()} else detectNetwork { request("/api/service/start","POST",JSONObject()){refresh()} }}
         deleteSelectionButton=button(tr("Delete")){deleteSelection()}
-        bar.addView(deleteSelectionButton);bar.addView(toggle);layout.addView(bar)
-        logToolbar=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(padding,0,padding,0)};layout.addView(logToolbar)
+        pageBar=bar;bar.addView(deleteSelectionButton);layout.addView(bar)
         content=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(padding,dp(8),padding,dp(24))}
         contentScroll=ScrollView(this).apply {isFillViewport=true;addView(content)}
         layout.addView(contentScroll,LinearLayout.LayoutParams(-1,0,1f))
         val tabs=LinearLayout(this).apply{setPadding(dp(12),dp(8),dp(12),dp(8));setBackgroundColor(surface)}
-        listOf("Devices","Image library","Activity").forEach {name->val item=button(tabName(name)){page=name;render()};navigation[name]=item;tabs.addView(item,LinearLayout.LayoutParams(0,dp(64),1f))}
-        layout.addView(state,LinearLayout.LayoutParams(-1,dp(24)))
+        listOf("Services","Image library","Devices").forEach {name->val item=button(tabName(name)){page=name;render();contentScroll.scrollTo(0,0)};navigation[name]=item;tabs.addView(item,LinearLayout.LayoutParams(0,dp(48),1f).apply{marginStart=dp(2);marginEnd=dp(2)})}
+        layout.addView(state,LinearLayout.LayoutParams(-1,-2))
         layout.addView(tabs)
         setContentView(layout);render();refresh()
     }
     private fun button(label:String, primary:Boolean=false, action:()->Unit)=Button(this,null,0,if(primary)android.R.style.Widget_Material_Button_Colored else android.R.style.Widget_Material_Button_Borderless).apply {text=label;isAllCaps=false;setOnClickListener{action()}}
-    private fun tabName(name:String)=when(name){"Devices"->tr("Devices");"Image library"->tr("Images");else->tr("Activity")}
+    private fun tabName(name:String)=when(name){"Devices"->tr("Devices");"Image library"->tr("Images");else->tr("Services")}
     private fun actions(vararg items:Pair<String,()->Unit>) {
         val bar=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
         items.forEach { (label,action)->bar.addView(button(label,action=action),LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(8)}) }
@@ -168,7 +171,10 @@ class MainActivity : Activity() {
             if(info!=null&&info.serverAddress!=0)server=(0..3).joinToString("."){((info.serverAddress ushr (8*it)) and 255).toString()}
         }
         val mac=try{java.net.NetworkInterface.getByName(name)?.hardwareAddress?.joinToString(":"){"%02x".format(it.toInt() and 255)}?:""}catch(_:Exception){""}
-        val evidence=JSONObject().put("id",name).put("name",name).put("mac",mac).put("up",true).put("physical",true).put("addresses",addresses).put("dhcp_servers",JSONArray().apply{if(server!=null)put(server)}).put("source","android")
+        val ipv6=JSONArray()
+        props.linkAddresses.filter{it.address is java.net.Inet6Address}.forEach{a->ipv6.put(a.address.hostAddress?.substringBefore("%"))}
+        val index=try{java.net.NetworkInterface.getByName(name)?.index?:0}catch(_:Exception){0}
+        val evidence=JSONObject().put("ipv6_addresses",ipv6).put("ipv6_index",index).put("id",name).put("name",name).put("mac",mac).put("up",true).put("physical",true).put("addresses",addresses).put("dhcp_servers",JSONArray().apply{if(server!=null)put(server)}).put("source","android")
         return JSONObject().put("interface",name).put("android",evidence)
     }
     private fun detectNetwork(after:()->Unit={}) {
@@ -226,16 +232,113 @@ class MainActivity : Activity() {
         fun exists(key:String,id:String?):Boolean {val entries=snapshot.optJSONArray(key)?:return false;return (0 until entries.length()).any{entries.getJSONObject(it).optString("id")==id}}
         if(!exists("devices",selectedDeviceId))selectedDeviceId=null
         if(!exists("profiles",selectedProfileId))selectedProfileId=null
-        deleteSelectionButton.visibility=if(page=="Activity")View.GONE else View.VISIBLE
+        deleteSelectionButton.visibility=if(page=="Services")View.GONE else View.VISIBLE
         deleteSelectionButton.isEnabled=!deletingSelection && (if(page=="Devices")selectedDeviceId!=null else selectedProfileId!=null)
-        logToolbar.removeAllViews();logToolbar.visibility=if(page=="Activity")View.VISIBLE else View.GONE
-        content.removeAllViews();heading.text=when(page){"Devices"->tr("Devices");"Image library"->tr("Image library");else->tr("Activity")}
-        for((name,item)in navigation){item.setTextColor(if(name==page)android.graphics.Color.parseColor(if(dark)"#AFCFFF" else "#245EA7") else muted);item.isSelected=name==page}
-        when(page){
-            "Devices"->{actions(tr("Add device") to {device(JSONObject())});val devices=snapshot.optJSONArray("devices");if(devices==null||devices.length()==0)row(tr("No devices yet"),"",""){device(JSONObject())};devices?.each {d->val profiles=snapshot.optJSONArray("profiles");var assigned=tr("No image assigned");val defaultId=snapshot.optJSONObject("default_profiles")?.optString(d.optString("architecture"));profiles?.each{if(it.optString("id")==d.optString("profile_id"))assigned=it.optString("name") else if(d.isNull("profile_id")&&it.optString("id")==defaultId)assigned=tr("Assign by architecture")+"  "+it.optString("name")};row(d.optString("name").ifEmpty{d.optString("mac").ifEmpty{d.optString("ip")}},listOf(d.optString("ip"),d.optString("architecture"),d.optString("model")).filter{it.isNotBlank()&&it!="null"}.joinToString("  "),assigned,selected=d.optString("id")==selectedDeviceId,longAction={deviceMenu(d)}){selectedDeviceId=d.optString("id");render()}}}
-            "Image library"->{architectureDefaults();actions(tr("Import ISO") to {pickIso()},tr("Advanced manual setup") to {profile(JSONObject())});isoTrustCheck=CheckBox(this).apply{text=tr("Trust selected local ISO source");isChecked=trustLocalIso;setTextColor(ink);setOnCheckedChangeListener{_,checked->trustLocalIso=checked}};content.addView(isoTrustCheck);snapshot.optJSONArray("profiles")?.each {p->row(p.optString("system_name").ifBlank{p.optString("name")},"${p.optString("name")}  ${p.optString("architecture")}  ${p.optString("kind")}",(if(p.optString("status")=="needs-attention")tr("Needs setup") else p.optString("media")),logoId(p),selected=p.optString("id")==selectedProfileId,longAction={profileMenu(p)}){selectedProfileId=p.optString("id");render()}}}
-            else->{val logBar=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(0,dp(4),0,dp(12))};val filterRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL};filterRow.addView(button(tr("Log level"),action={chooseLogLevel()}),LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(16)});filterRow.addView(CheckBox(this).apply{text=tr("Include private data");isChecked=exportRaw;setTextColor(ink);setOnCheckedChangeListener{_,checked->exportRaw=checked}},LinearLayout.LayoutParams(0,-2,1f));logBar.addView(filterRow);logBar.addView(button(tr("Export diagnostics"),action={saveDiagnostics()}),LinearLayout.LayoutParams(-2,-2).apply{topMargin=dp(12);gravity=Gravity.END});val logActions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL};logActions.addView(button(tr("Clear logs")){request("/api/events","DELETE"){refresh()}},LinearLayout.LayoutParams(0,-2,1f));logActions.addView(button(tr("Back to top")){contentScroll.smoothScrollTo(0,0)},LinearLayout.LayoutParams(0,-2,1f));logBar.addView(logActions);logToolbar.addView(logBar);val events=snapshot.optJSONArray("events");if(events==null||events.length()==0)row(tr("No activity yet"),"",""){};events?.let{for(i in it.length()-1 downTo 0){val e=it.getJSONObject(i);row(e.optString("protocol"),e.optString("message"),e.optString("device")) {}}}}
+        val home=page=="Services"
+        pageBar.visibility=if(home)View.GONE else View.VISIBLE
+        refreshButton.visibility=if(home)View.VISIBLE else View.GONE
+        (toggle.parent as? android.view.ViewGroup)?.removeView(toggle)
+        (state.parent as? android.view.ViewGroup)?.removeView(state)
+        if(!home){
+            pageBar.addView(toggle,LinearLayout.LayoutParams(-2,-2))
+            layout.addView(state,layout.childCount-1,LinearLayout.LayoutParams(-1,-2))
         }
+        content.removeAllViews();heading.text=when(page){"Devices"->tr("Devices");"Image library"->tr("Image library");else->tr("Services")}
+        for((name,item)in navigation){
+            val active=name==page
+            item.setTextColor(if(active)ink else muted)
+            item.background=android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x180066CC),
+                shape(if(active)android.graphics.Color.parseColor(if(dark)"#33445D" else "#DCE8F8") else surface),null)
+            item.isSelected=active
+        }
+        when(page){
+            "Devices"->{actions(tr("Add device") to {device(JSONObject())});val devices=snapshot.optJSONArray("devices");if(devices==null||devices.length()==0)row(tr("No devices yet"),"",""){device(JSONObject())};devices?.each {d->val profiles=snapshot.optJSONArray("profiles");var assigned=tr("No image assigned");val defaultId=snapshot.optJSONObject("default_profiles")?.optString(d.optString("architecture"));profiles?.each{if(it.optString("id")==d.optString("profile_id"))assigned=it.optString("name") else if(d.isNull("profile_id")&&it.optString("id")==defaultId)assigned=tr("Assign by architecture")+"  "+it.optString("name")};row(d.optString("name").ifEmpty{d.optString("mac").ifEmpty{d.optString("ip").takeIf{it!="null"&&it.isNotBlank()}?:d.optJSONArray("ipv6")?.optString(0).orEmpty()}},listOf(d.optString("ip").takeIf{it!="null"&&it.isNotBlank()}?:d.optJSONArray("ipv6")?.optString(0).orEmpty(),d.optString("architecture"),d.optString("model")).filter{it.isNotBlank()&&it!="null"}.joinToString("  "),assigned,selected=d.optString("id")==selectedDeviceId,longAction={deviceMenu(d)}){selectedDeviceId=d.optString("id");render()}}}
+            "Image library"->{architectureDefaults();actions(tr("Import ISO") to {pickIso()},tr("Advanced manual setup") to {profile(JSONObject())});isoTrustCheck=CheckBox(this).apply{text=tr("Trust selected local ISO source");isChecked=trustLocalIso;setTextColor(ink);setOnCheckedChangeListener{_,checked->trustLocalIso=checked}};content.addView(isoTrustCheck);snapshot.optJSONArray("profiles")?.each {p->row(p.optString("system_name").ifBlank{p.optString("name")},"${p.optString("name")}  ${p.optString("architecture")}  ${p.optString("kind")}",(if(p.optString("status")=="needs-attention")tr("Needs setup") else p.optString("media")),logoId(p),selected=p.optString("id")==selectedProfileId,longAction={profileMenu(p)}){selectedProfileId=p.optString("id");render();manual(p)}}}
+            else->renderServices()
+        }
+    }
+    private fun serviceCard(title:String?=null):LinearLayout {
+        if(title!=null)content.addView(TextView(this).apply{
+            text=tr(title);textSize=15f;setTextColor(muted);setTypeface(null,Typeface.BOLD)
+            setPadding(dp(4),dp(10),0,dp(6))
+        })
+        return LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;background=shape(surface)
+            setPadding(dp(16),dp(6),dp(16),dp(8))
+            content.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
+        }
+    }
+
+    private fun renderServices(){
+        val status=serviceCard()
+        val line=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(48)}
+        line.addView(TextView(this).apply{text=tr("Status");textSize=16f;setTextColor(ink)})
+        state.gravity=Gravity.END or Gravity.CENTER_VERTICAL
+        state.textSize=14f;state.setPadding(dp(8),0,0,0)
+        line.addView(state,LinearLayout.LayoutParams(0,-2,1f))
+        status.addView(line)
+        toggle.background=android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x30ffffff),
+            shape(android.graphics.Color.parseColor(if(snapshot.optBoolean("running")) "#993F3B" else "#275B94")),null)
+        toggle.backgroundTintList=null
+        toggle.setTextColor(android.graphics.Color.WHITE)
+        status.addView(toggle,LinearLayout.LayoutParams(-1,-2))
+
+        val net=serviceCard("Network")
+        val settings=snapshot.optJSONObject("settings")
+        for((label,key) in listOf("Server IPv4" to "server_ip","Server IPv6" to "server_ipv6","HTTP port" to "http_port","TFTP port" to "tftp_port")){
+            val value=settings?.optString(key).orEmpty()
+            val item=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(48)}
+            item.addView(TextView(this).apply{text=tr(label);textSize=16f;setTextColor(ink)},LinearLayout.LayoutParams(0,-2,1f))
+            item.addView(TextView(this).apply{
+                text=if(value.isBlank() || value=="null" || value=="0.0.0.0")tr("None") else value
+                textSize=14f;setTextColor(muted);gravity=Gravity.END
+            },LinearLayout.LayoutParams(0,-2,1f))
+            if(settings!=null && !snapshot.optBoolean("running")){
+                val ripple=android.util.TypedValue()
+                theme.resolveAttribute(android.R.attr.selectableItemBackground,ripple,true)
+                item.setBackgroundResource(ripple.resourceId);item.isFocusable=true;item.setOnClickListener{network()}
+            }
+            net.addView(item)
+        }
+
+        val activity=serviceCard("Recent activity")
+        activity.addView(button(tr("Export activity logs")){saveActivityLogs()})
+        activity.addView(button(tr("Clear logs")){confirmClearLogs()})
+        val events=snapshot.optJSONArray("events")
+        if(events==null || events.length()==0)activity.addView(TextView(this).apply{
+            text=tr("No activity yet");setTextColor(muted);setPadding(0,dp(8),0,dp(8))
+        }) else {
+            val timeFormat=android.text.format.DateFormat.getTimeFormat(this)
+            for(i in events.length()-1 downTo maxOf(0,events.length()-100)){
+                val event=events.getJSONObject(i)
+                activity.addView(TextView(this).apply{
+                    text=message(event.optString("message"));textSize=15f;setTextColor(ink);setPadding(0,dp(12),0,0)
+                })
+                activity.addView(TextView(this).apply{
+                    text=listOf(event.optString("protocol"),event.optString("device"),timeFormat.format(java.util.Date(event.optLong("time")*1000))).joinToString(" · ")
+                    textSize=12f;setTextColor(muted)
+                })
+            }
+        }
+        activity.addView(button(tr("Back to top")){contentScroll.smoothScrollTo(0,0)})
+        val diagnostics=serviceCard("Export diagnostics")
+        diagnostics.addView(button(tr("Log level")){chooseLogLevel()})
+        diagnostics.addView(CheckBox(this).apply{text=tr("Include private data");isChecked=exportRaw;setOnCheckedChangeListener{_,checked->exportRaw=checked}})
+        diagnostics.addView(button(tr("Export diagnostics")){saveDiagnostics()})
+    }
+
+    private fun saveActivityLogs(){
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type="application/x-ndjson"
+            putExtra(Intent.EXTRA_TITLE,"bootah-activity.jsonl")
+        },43)
+    }
+    private fun confirmClearLogs(){
+        AlertDialog.Builder(this).setTitle(tr("Clear logs")).setMessage(tr("Delete all saved activity logs?"))
+            .setNegativeButton(tr("Cancel"),null).setPositiveButton(tr("Clear logs")){_,_->request("/api/events","DELETE"){refresh()}}.show()
     }
     private fun chooseLogLevel(){val levels=arrayOf(tr("Errors"),tr("Standard"),tr("Detailed"));val values=arrayOf("error","info","debug");AlertDialog.Builder(this).setTitle(tr("Log level")).setSingleChoiceItems(levels,values.indexOf(exportLogLevel)){dialog,index->exportLogLevel=values[index];dialog.dismiss()}.show()}
     private fun saveDiagnostics(){
@@ -269,6 +372,16 @@ class MainActivity : Activity() {
     private fun pickIso(){pendingIsoTrust=trustLocalIso;trustLocalIso=false;isoTrustCheck?.isChecked=false;startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="*/*";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_MIME_TYPES,arrayOf("application/x-iso9660-image","application/octet-stream"))},40)}
     @Deprecated("Framework activity result compatibility")
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){super.onActivityResult(requestCode,resultCode,data);if(requestCode==41){val pending=pendingAutomation;val next=pendingAutomationNext;pendingAutomation=null;pendingAutomationNext=null;if(resultCode==RESULT_OK&&pending!=null&&data?.data!=null)uploadAutomation(pending,data.data!!,next?:{} ) else next?.invoke();return};if(resultCode!=RESULT_OK)return;val uri=data?.data?:return
+        if(requestCode==43){
+            request("/api/events"){history->worker.execute{
+                try {
+                    contentResolver.openOutputStream(uri,"wt")?.bufferedWriter(Charsets.UTF_8)?.use{it.write(history)}
+                        ?: throw java.io.IOException(tr("Export failed"))
+                    runOnUiThread{Toast.makeText(this,tr("Logs exported"),Toast.LENGTH_SHORT).show()}
+                }catch(e:Exception){runOnUiThread{Toast.makeText(this,e.localizedMessage,Toast.LENGTH_LONG).show()}}
+            }}
+            return
+        }
         if(requestCode==42){exportDiagnostics(uri);return}
         if(requestCode!=40)return
         if(endpoint!="http://127.0.0.1:9080"){Toast.makeText(this,tr("ISO import requires a local service"),Toast.LENGTH_LONG).show();return}
@@ -321,10 +434,11 @@ class MainActivity : Activity() {
     private fun device(d:JSONObject){
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(8),dp(24),dp(8))}
         panel.addView(TextView(this).apply{text=tr("Enter a MAC or IP address");setTextColor(muted);textSize=13f})
-        val inputs=listOf("MAC" to "mac","IP" to "ip","Name" to "name","Model" to "model").associate{(label,key)->panel.addView(TextView(this).apply{text=tr(label);textSize=12f;setTextColor(muted);setPadding(0,dp(12),0,0)});val edit=EditText(this).apply{isSingleLine=true;setText(d.optString(key).takeIf{it!="null"}.orEmpty())};panel.addView(edit);key to edit}
+        val originalIp=d.optString("ip").takeIf{it.isNotBlank()&&it!="null"}?:d.optJSONArray("ipv6")?.optString(0).orEmpty()
+        val inputs=listOf("MAC" to "mac","IP" to "ip","Name" to "name","Model" to "model").associate{(label,key)->panel.addView(TextView(this).apply{text=tr(label);textSize=12f;setTextColor(muted);setPadding(0,dp(12),0,0)});val edit=EditText(this).apply{isSingleLine=true;setText(if(key=="ip")d.optString("ip").takeIf{it.isNotBlank()&&it!="null"}?:d.optJSONArray("ipv6")?.optString(0).orEmpty() else d.optString(key).takeIf{it!="null"}.orEmpty())};panel.addView(edit);key to edit}
         val profiles=snapshot.optJSONArray("profiles")?:JSONArray();val defaultId=snapshot.optJSONObject("default_profiles")?.optString(d.optString("architecture"));val defaultName=(0 until profiles.length()).map{profiles.getJSONObject(it)}.firstOrNull{it.optString("id")==defaultId}?.optString("name");val names=mutableListOf(defaultName?.let{tr("Assign by architecture")+"  "+it}?:tr("No image assigned"));profiles.each{names.add(it.optString("name"))};panel.addView(TextView(this).apply{text=tr("Boot image");setTextColor(muted);textSize=12f;setPadding(0,dp(16),0,0)})
         val picker=Spinner(this);picker.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,names);for(i in 0 until profiles.length())if(profiles.getJSONObject(i).optString("id")==d.optString("profile_id"))picker.setSelection(i+1);panel.addView(picker)
-        AlertDialog.Builder(this).setTitle(tr("Devices")).setView(ScrollView(this).apply{addView(panel)}).setNegativeButton(tr("Cancel"),null).setPositiveButton(tr("Save")){_,_->if(inputs["mac"]?.text.isNullOrBlank()&&inputs["ip"]?.text.isNullOrBlank()){Toast.makeText(this,tr("Enter a MAC or IP address"),Toast.LENGTH_LONG).show();return@setPositiveButton};for((key,edit)in inputs)d.put(key,if(key=="ip"&&edit.text.isBlank())JSONObject.NULL else edit.text.toString());d.put("profile_id",if(picker.selectedItemPosition==0)JSONObject.NULL else profiles.getJSONObject(picker.selectedItemPosition-1).getString("id"));request("/api/devices","POST",d){refresh()}}.show()
+        AlertDialog.Builder(this).setTitle(tr("Devices")).setView(ScrollView(this).apply{addView(panel)}).setNegativeButton(tr("Cancel"),null).setPositiveButton(tr("Save")){_,_->if(inputs["mac"]?.text.isNullOrBlank()&&inputs["ip"]?.text.isNullOrBlank()){Toast.makeText(this,tr("Enter a MAC or IP address"),Toast.LENGTH_LONG).show();return@setPositiveButton};for((key,edit)in inputs)d.put(key,if(key=="ip"&&edit.text.isBlank())JSONObject.NULL else edit.text.toString());val enteredIp=inputs["ip"]?.text.toString().trim();if(enteredIp==originalIp){if(enteredIp.contains(":"))d.put("ip",JSONObject.NULL)}else if(enteredIp.contains(":")){d.put("ip",JSONObject.NULL);d.put("ipv6",JSONArray().put(enteredIp))}else{d.put("ipv6",JSONArray())};d.put("profile_id",if(picker.selectedItemPosition==0)JSONObject.NULL else profiles.getJSONObject(picker.selectedItemPosition-1).getString("id"));request("/api/devices","POST",d){refresh()}}.show()
     }
     private fun profile(original:JSONObject){
         if(original.has("id")&&original.optJSONObject("secure_boot")?.optBoolean("eligible")==true){
@@ -430,6 +544,10 @@ class MainActivity : Activity() {
             val notes=(0 until (notesArray?.length()?:0)).mapNotNull{notesArray?.optString(it)}.map(::message).joinToString("\n")
             val status=tr(if(commands.isNotBlank())"Run these commands in the firmware" else if(result.optString("firmware") in setOf("pxe","efi"))"Select network boot in the firmware menu; no command is needed" else if(result.optString("firmware")=="openfirmware")"Use the network boot option in the firmware" else "Complete the boot configuration using the notes below")
             val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(8),dp(24),dp(8))}
+            p.optJSONObject("boot_files")?.let{files->
+                val entries=files.keys().asSequence().sorted().map{"$it   "+files.getString(it)}.toList()
+                if(entries.isNotEmpty())panel.addView(TextView(this).apply{text=entries.joinToString("\n");setTextIsSelectable(true);setTextColor(ink)})
+            }
             panel.addView(TextView(this).apply{text=status;textSize=13f;setTextColor(muted)})
             if(commands.isNotBlank())panel.addView(TextView(this).apply{text=commands;typeface=Typeface.MONOSPACE;textSize=13f;setTextColor(ink);setTextIsSelectable(true);setPadding(0,dp(12),0,0)})
             if(notes.isNotBlank())panel.addView(TextView(this).apply{text=notes;textSize=13f;setTextColor(muted);setPadding(0,dp(12),0,0)})
@@ -439,9 +557,17 @@ class MainActivity : Activity() {
         }
     }
     private fun settings(){
-        AlertDialog.Builder(this).setTitle(tr("Settings")).setItems(arrayOf("Connection","Network","Start local service","Start with root","Stop local service","About & open-source licenses","Check permissions again").map(::tr).plus(tr("Windows installation source")).toTypedArray()){_,index->
+        AlertDialog.Builder(this).setTitle(tr("Settings")).setItems(arrayOf("Connection","Network","Start local service","Start with root","Stop local service","About & open-source licenses","Check permissions again").map(::tr).plus(listOf("Windows installation source","Privacy Policy","Contact Us").map(::tr)).toTypedArray()){_,index->
             if(index==0)connectionSettings()
-            else when(index){1->network();2->startForegroundService(Intent(this,CoreService::class.java));3->startForegroundService(Intent(this,CoreService::class.java).putExtra("root",true));4->stopService(Intent(this,CoreService::class.java));5->about();6->checkPermissions(true);7->configureSmb()}
+            else when(index){1->network();2->startForegroundService(Intent(this,CoreService::class.java).putExtra("root",false));3->startForegroundService(Intent(this,CoreService::class.java).putExtra("root",true));4->stopService(Intent(this,CoreService::class.java));5->about();6->checkPermissions(true);7->configureSmb()
+                8,9->{
+                    val link=if(index==8)Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://permutation.work/bootah/privacy/"))
+                        else Intent(Intent.ACTION_SENDTO,android.net.Uri.parse("mailto:appfeedback@kunagisa.moe"))
+                    try{startActivity(link)}catch(_:android.content.ActivityNotFoundException){
+                        AlertDialog.Builder(this).setMessage(link.data?.schemeSpecificPart?.takeIf{index==9}?:link.dataString)
+                            .setPositiveButton(tr("OK"),null).show()
+                    }
+                }}
         }.show()
     }
     private fun connectionSettings(){
@@ -525,18 +651,68 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle(tr("About & open-source licenses")).setView(ListView(this).apply{addHeaderView(header,null,false);setAdapter(adapter);divider=null}).setPositiveButton(tr("Close"),null).show()
     }
     private fun network(){
-        val settings=snapshot.optJSONObject("settings")?:return
-        val fields=linkedMapOf("Server IPv4" to "server_ip","Listen IPv4" to "bind_ip","Pool start" to "pool_start","Pool end" to "pool_end","Subnet mask" to "subnet","DHCP port" to "dhcp_port","TFTP port" to "tftp_port","HTTP port" to "http_port")
-        val proxyLabel=tr("ProxyDHCP (external DHCP assigns addresses)")
-        dialog(tr("Network"),fields.map{(label,key)->label to settings.optString(key)},listOf("Detect DHCP automatically" to settings.optBoolean("dhcp_auto"),"Allocate addresses" to settings.optBoolean("dhcp_enabled"),"Ethernet protocols" to settings.optBoolean("ethernet_enabled"),proxyLabel to settings.optBoolean("proxy_dhcp_enabled"))){values->
-            for((label,key)in fields){val value=values[label].orEmpty();if(key.endsWith("_port")){val port=value.toIntOrNull();if(port==null||port !in 1..65535){Toast.makeText(this,tr("Port must be 1–65535"),Toast.LENGTH_LONG).show();return@dialog};settings.put(key,port)}else settings.put(key,value)}
-            val automatic=values["Detect DHCP automatically"].toBoolean()
-            settings.put("dhcp_auto",automatic)
-            if(!automatic && values["Allocate addresses"].toBoolean() && values[proxyLabel].toBoolean()){Toast.makeText(this,tr("Address allocation and ProxyDHCP cannot both be enabled"),Toast.LENGTH_LONG).show();return@dialog}
-            settings.put("proxy_dhcp_enabled",!automatic && values[proxyLabel].toBoolean())
-            settings.put("dhcp_enabled",!automatic && values["Allocate addresses"].toBoolean()).put("ethernet_enabled",values["Ethernet protocols"].toBoolean())
-            request("/api/settings","PUT",settings){detectNetwork()}
+        val settings=JSONObject((snapshot.optJSONObject("settings")?:return).toString())
+        val interfaces=snapshot.optJSONObject("network")?.optJSONArray("interfaces")?:JSONArray()
+        val local=networkEvidence().optJSONObject("android")
+        if(local!=null && interfaces.length()==0)interfaces.put(local)
+        val v4=mutableListOf<String>();val v6=linkedMapOf<String,Int>()
+        interfaces.each{iface->if(iface.optBoolean("up")){
+            iface.optJSONArray("addresses")?.each{a->v4.add(a.getString("ip"))}
+            val ips=iface.optJSONArray("ipv6_addresses")?:JSONArray()
+            for(i in 0 until ips.length())v6[ips.getString(i)]=iface.optInt("ipv6_index")
+        }}
+        val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(8),dp(24),dp(8))}
+        fun picker(label:String,choices:List<String>,current:String):Spinner?{
+            if(choices.isEmpty())return null
+            panel.addView(TextView(this).apply{text=tr(label);setTextColor(muted)})
+            return Spinner(this).also{spinner->
+                spinner.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf(tr("None"))+choices)
+                spinner.setSelection(choices.indexOf(current)+1);panel.addView(spinner)
+            }
         }
+        val ipv4=v4.distinct()
+        val ipv6=v6.keys.toList()
+        val pick4=picker("Server IPv4",ipv4,settings.optString("server_ip"))
+        val pick6=picker("Server IPv6",ipv6,settings.optString("server_ipv6"))
+        val fields=linkedMapOf("Pool start" to "pool_start","Pool end" to "pool_end","Subnet mask" to "subnet","DHCP port" to "dhcp_port","TFTP port" to "tftp_port","HTTP port" to "http_port")
+        val inputs=fields.mapValues{(label,key)->
+            panel.addView(TextView(this).apply{text=tr(label);setTextColor(muted)})
+            EditText(this).apply{isSingleLine=true;setText(settings.optString(key));isEnabled=key!="tftp_port" || !localCore() || !getSharedPreferences("core",MODE_PRIVATE).getBoolean("root",false);panel.addView(this)}
+        }
+        fun toggle(label:String,key:String):Switch=Switch(this).apply{text=tr(label);isChecked=settings.optBoolean(key);panel.addView(this)}
+        val automatic=toggle("Detect DHCP automatically","dhcp_auto")
+        val allocate=toggle("Allocate addresses","dhcp_enabled")
+        val proxy=toggle("ProxyDHCP (external DHCP assigns addresses)","proxy_dhcp_enabled")
+        val ethernet=toggle("Ethernet protocols","ethernet_enabled")
+        val discovery=if(pick6!=null)toggle("IPv6 boot discovery","dhcpv6_enabled")else null
+        AlertDialog.Builder(this).setTitle(tr("Network")).setView(ScrollView(this).apply{addView(panel)})
+            .setNegativeButton(tr("Cancel"),null).setPositiveButton(tr("Save")){_,_->
+                for((label,key)in fields){val value=inputs.getValue(label).text.toString()
+                    if(key.endsWith("_port")){
+                        val port=value.toIntOrNull()
+                        if(port==null||port !in 1..65535){Toast.makeText(this,tr("Port must be 1–65535"),Toast.LENGTH_LONG).show();return@setPositiveButton}
+                        settings.put(key,port)
+                    }else settings.put(key,value)
+                }
+                val address4=pick4?.selectedItemPosition?.takeIf{it>0}?.let{ipv4[it-1]}
+                val address6=pick6?.selectedItemPosition?.takeIf{it>0}?.let{ipv6[it-1]}
+                if(address4==null&&address6==null){Toast.makeText(this,tr("Select a local network address"),Toast.LENGTH_LONG).show();return@setPositiveButton}
+                if(address4!=null&&!automatic.isChecked&&allocate.isChecked&&proxy.isChecked){Toast.makeText(this,tr("Address allocation and ProxyDHCP cannot both be enabled"),Toast.LENGTH_LONG).show();return@setPositiveButton}
+                if(address4!=null&&address4!=settings.optString("server_ip"))interfaces.each{adapter->
+                    adapter.optJSONArray("addresses")?.each{address->if(address.optString("ip")==address4){
+                        settings.put("interface",adapter.optString("id")).put("server_mac",adapter.optString("mac"))
+                            .put("subnet",address.optString("subnet"))
+                    }}
+                }
+                settings.put("server_ip",address4?:"0.0.0.0").put("bind_ip",address4?:"0.0.0.0")
+                    .put("server_ipv6",address6?:JSONObject.NULL).put("bind_ipv6",JSONObject.NULL).put("ipv6_interface",v6[address6]?:0)
+                    .put("dhcpv6_enabled",address6!=null&&discovery?.isChecked==true)
+                    .put("dhcp_auto",address4!=null&&automatic.isChecked)
+                    .put("dhcp_enabled",address4!=null&&!automatic.isChecked&&allocate.isChecked)
+                    .put("proxy_dhcp_enabled",address4!=null&&!automatic.isChecked&&proxy.isChecked)
+                    .put("ethernet_enabled",address4!=null&&ethernet.isChecked)
+                request("/api/settings","PUT",settings){refresh()}
+            }.show()
     }
     override fun onResume(){super.onResume();handler.post(poll)}
     override fun onPause(){handler.removeCallbacks(poll);super.onPause()}

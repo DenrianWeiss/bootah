@@ -388,7 +388,7 @@ fn draw_page(frame: &mut Frame, area: Rect, app: &App, manager: &Manager) {
                     Row::new(vec![
                         if d.name.is_empty() {
                             if d.mac.is_empty() {
-                                d.ip.map(|ip| ip.to_string()).unwrap_or_default()
+                                d.ip.map(|ip| ip.to_string()).or_else(|| d.ipv6.first().map(ToString::to_string)).unwrap_or_default()
                             } else {
                                 d.mac.clone()
                             }
@@ -960,6 +960,7 @@ async fn handle_key(app: &mut App, key: KeyEvent, manager: &Manager) {
                     ("MAC".into(), String::new()),
                     ("IP".into(), String::new()),
                     ("Name".into(), String::new()),
+                    ("IPv6 addresses".into(), String::new()),
                 ],
                 focus: 0,
             })
@@ -977,6 +978,7 @@ async fn handle_key(app: &mut App, key: KeyEvent, manager: &Manager) {
                         d.ip.map(|ip| ip.to_string()).unwrap_or_default(),
                     ),
                     ("Model".into(), d.model.clone()),
+                    ("IPv6 addresses".into(), d.ipv6.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")),
                 ],
                 focus: 0,
             });
@@ -1156,7 +1158,13 @@ async fn handle_key(app: &mut App, key: KeyEvent, manager: &Manager) {
                         ("TFTP port".into(), n.tftp_port.to_string()),
                         ("HTTP port".into(), n.http_port.to_string()),
                         ("PXE port".into(), n.pxe_port.to_string()),
-                    ],
+                    ].into_iter().chain(
+                        crate::network::interfaces().unwrap_or_default().iter().any(|i| i.up && !i.ipv6_addresses.is_empty())
+                            .then(|| ("Server IPv6".into(), n.server_ipv6.map(|ip| ip.to_string()).unwrap_or_default()))
+                    ).filter(|(label, _): &(String, String)| {
+                        crate::network::interfaces().unwrap_or_default().iter().any(|i| i.up && !i.addresses.is_empty())
+                            || !matches!(label.as_str(), "Server IPv4" | "Listen IPv4" | "Address pool start" | "Address pool end" | "Subnet mask" | "DHCP mode (0 off/1 allocate/2 proxy/3 auto)" | "Router IPv4 (optional)" | "Ethernet protocol (y/n)")
+                    }).collect(),
                     focus: 0,
                 });
             }
@@ -1529,7 +1537,14 @@ fn input_mac(manager: &Manager, mac: Option<String>, ip: Option<Ipv4Addr>) -> Op
     };
     known.or_else(|| crate::neighbors::lookup(&interface).remove(&ip))
 }
+fn ipv6_input(fields: &[(String, String)], index: usize) -> Result<Vec<std::net::Ipv6Addr>, String> {
+    fields.get(index).map(|(_, text)| text.as_str()).unwrap_or("")
+        .split(',').map(str::trim).filter(|value| !value.is_empty())
+        .map(|value| value.parse::<std::net::Ipv6Addr>().map_err(|error| error.to_string()))
+        .collect()
+}
 fn add_device(manager: &Manager, fields: &[(String, String)]) -> Result<String, String> {
+    let ipv6 = ipv6_input(fields, 3)?;
     let mac = normalize_mac(&fields[0].1);
     let ip = if fields[1].1.trim().is_empty() {
         None
@@ -1542,7 +1557,7 @@ fn add_device(manager: &Manager, fields: &[(String, String)]) -> Result<String, 
                 .map_err(|e| e.to_string())?,
         )
     };
-    if mac.is_none() && ip.is_none() {
+    if mac.is_none() && ip.is_none() && ipv6.is_empty() {
         return Err("A device needs a MAC or IP address".into());
     }
     let mac = input_mac(manager, mac, ip).unwrap_or_default();
@@ -1550,18 +1565,19 @@ fn add_device(manager: &Manager, fields: &[(String, String)]) -> Result<String, 
     if s.config
         .devices
         .iter()
-        .any(|d| (!mac.is_empty() && d.mac == mac) || (ip.is_some() && d.ip == ip))
+        .any(|d| (!mac.is_empty() && d.mac == mac) || (ip.is_some() && d.ip == ip) || d.ipv6.iter().any(|ip| ipv6.contains(ip)))
     {
         return Err("Device already exists".into());
     }
     s.config.devices.push(Device {
         id: if mac.is_empty() {
-            format!("ip-{}", ip.unwrap())
+            format!("ip-{}", ip.map(std::net::IpAddr::V4).unwrap_or_else(|| ipv6[0].into()))
         } else {
             mac.replace(':', "")
         },
         mac,
         ip,
+        ipv6,
         name: fields[2].1.trim().into(),
         ..Default::default()
     });
@@ -1576,6 +1592,7 @@ fn edit_device(
     index: usize,
     fields: &[(String, String)],
 ) -> Result<String, String> {
+    let ipv6 = ipv6_input(fields, 4)?;
     let mac = normalize_mac(&fields[1].1);
     let ip = if fields[2].1.trim().is_empty() {
         None
@@ -1588,7 +1605,7 @@ fn edit_device(
                 .map_err(|e| e.to_string())?,
         )
     };
-    if mac.is_none() && ip.is_none() {
+    if mac.is_none() && ip.is_none() && ipv6.is_empty() {
         return Err("A device needs a MAC or IP address".into());
     }
     let mac = input_mac(manager, mac, ip);
@@ -1597,7 +1614,7 @@ fn edit_device(
         i != index
             && ((!mac.as_deref().unwrap_or_default().is_empty()
                 && d.mac == mac.as_deref().unwrap_or_default())
-                || (ip.is_some() && d.ip == ip))
+                || (ip.is_some() && d.ip == ip) || d.ipv6.iter().any(|ip| ipv6.contains(ip)))
     }) {
         return Err("Device already exists".into());
     }
@@ -1616,6 +1633,7 @@ fn edit_device(
     device.name = fields[0].1.trim().into();
     device.mac = mac.unwrap_or_default();
     device.ip = ip;
+    device.ipv6 = ipv6;
     device.model = fields[3].1.trim().into();
     device.auto_registered = false;
     if let Err(e) = s.save() {
@@ -1715,6 +1733,13 @@ fn delete_device(
     Ok("Device deleted".into())
 }
 fn save_network(manager: &Manager, fields: &[(String, String)]) -> Result<String, String> {
+    let current = manager.state.lock().unwrap().config.settings.clone();
+    let labels = ["Server IPv4", "Listen IPv4", "Network interface", "Adapter MAC", "Transport (http/tftp)", "Address pool start", "Address pool end", "Subnet mask", "DHCP mode (0 off/1 allocate/2 proxy/3 auto)", "Ethernet protocol (y/n)", "Router IPv4 (optional)", "DHCP port", "TFTP port", "HTTP port", "PXE port", "Server IPv6"];
+    let defaults = ["0.0.0.0".into(), "0.0.0.0".into(), current.interface, current.server_mac, current.boot_transport,
+        current.pool_start.to_string(), current.pool_end.to_string(), current.subnet.to_string(), "0".into(), "n".into(), String::new(), current.dhcp_port.to_string(), current.tftp_port.to_string(), current.http_port.to_string(), current.pxe_port.to_string(), String::new()];
+    let fields: Vec<_> = labels.iter().zip(defaults).map(|(label, default)| {
+        ((*label).to_string(), fields.iter().find(|(name, _)| name == label).map(|(_, value)| value.clone()).unwrap_or(default))
+    }).collect();
     let parse_ip = |i: usize| fields[i].1.parse::<Ipv4Addr>().map_err(|e| e.to_string());
     let number = |i: usize| fields[i].1.parse::<u16>().map_err(|e| e.to_string());
     let mut s = manager.state.lock().unwrap();
@@ -1722,6 +1747,12 @@ fn save_network(manager: &Manager, fields: &[(String, String)]) -> Result<String
         return Err("Stop services first".into());
     }
     let mut n = s.config.settings.clone();
+    n.server_ipv6 = fields.get(15).filter(|(_, value)| !value.trim().is_empty())
+        .map(|(_, value)| value.trim().parse::<std::net::Ipv6Addr>().map_err(|e| e.to_string())).transpose()?;
+    n.ipv6_interface = n.server_ipv6.and_then(|ip| crate::network::interfaces().ok()?.into_iter()
+        .find(|i| i.up && i.ipv6_addresses.contains(&ip)).map(|i| i.ipv6_index)).unwrap_or(0);
+    n.dhcpv6_enabled = n.server_ipv6.is_some();
+    n.bind_ipv6 = None;
     n.server_ip = parse_ip(0)?;
     n.bind_ip = parse_ip(1)?;
     n.interface = fields[2].1.clone();
@@ -1745,6 +1776,10 @@ fn save_network(manager: &Manager, fields: &[(String, String)]) -> Result<String
     n.dhcp_enabled = mode == 1;
     n.proxy_dhcp_enabled = mode == 2;
     n.ethernet_enabled = fields[9].1.eq_ignore_ascii_case("y");
+    if n.server_ip.is_unspecified() {
+        n.dhcp_auto = false; n.dhcp_enabled = false; n.proxy_dhcp_enabled = false; n.ethernet_enabled = false;
+    }
+    if n.server_ip.is_unspecified() && n.server_ipv6.is_none() { return Err("Select a local network address".into()); }
     n.router = if fields[10].1.trim().is_empty() {
         None
     } else {

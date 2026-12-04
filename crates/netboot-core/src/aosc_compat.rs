@@ -1,4 +1,4 @@
-use std::{fs, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -64,58 +64,10 @@ pub fn prepare(
     architecture: &str,
 ) -> Result<(), String> {
     inspect_cpio(&mut crate::archive::decoded(original)?)?;
-    let hooks = "var/lib/dracut/hooks";
-    let overlay = cache.join("overlay");
-    let client = overlay.join("usr/bin/bootah-media");
-    fs::create_dir_all(client.parent().unwrap()).map_err(err)?;
-    fs::copy(crate::linux_compat::client_for_initrd(original, architecture)?, &client).map_err(err)?;
-    let hook = overlay
-        .join(hooks)
-        .join("initqueue/online/05-bootah-media.sh");
-    fs::create_dir_all(hook.parent().unwrap()).map_err(err)?;
-    fs::write(&hook, HOOK).map_err(err)?;
-    let connector = overlay.join("usr/bin/bootah-media-connect");
-    fs::write(&connector, crate::fedora_compat::CONNECT).map_err(err)?;
-    let units = overlay.join("etc/systemd/system");
-    fs::create_dir_all(&units).map_err(err)?;
-    fs::write(
-        units.join("bootah-media.service"),
-        crate::fedora_compat::UNIT,
+    crate::linux_compat::prepare_dracut(
+        original,
+        output,
+        cache,
+        &crate::linux_compat::client_for_initrd(original, architecture)?,
     )
-    .map_err(err)?;
-    let pivot = overlay
-        .join(hooks)
-        .join("pre-pivot/05-bootah-media-unit.sh");
-    fs::create_dir_all(pivot.parent().unwrap()).map_err(err)?;
-    fs::write(&pivot, crate::fedora_compat::PIVOT).map_err(err)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [&client, &hook, &connector, &pivot] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(err)?;
-        }
-    }
-    crate::linux_compat::append(original, output, &overlay)?;
-    Ok(())
 }
-
-const HOOK: &str = r#"#!/usr/bin/bash
-[ -e /run/bootah-media.done ] && return 0
-transport= server= export_name=
-for arg in $(cat /proc/cmdline); do
-    case "$arg" in
-        bootah.media=*) transport=${arg#*=} ;;
-        bootah.server=*) server=${arg#*=} ;;
-        bootah.export=*) export_name=${arg#*=} ;;
-    esac
-done
-[ "$transport" = nbd ] || return 0
-[ -n "$server" ] && [ -n "$export_name" ] || { warn 'Bootah LiveKit: missing NBD parameters'; return 1; }
-echo 'Bootah LiveKit: connecting original ISO via NBD' >/dev/console
-modprobe nbd nbds_max=1 max_part=0 || { warn 'Bootah LiveKit: matching NBD module failed'; return 1; }
-udevadm settle --timeout=10 || true
-systemctl start bootah-media.service || { warn 'Bootah LiveKit: NBD connection failed'; return 1; }
-udevadm trigger --action=change /sys/class/block/nbd0 || true
-: > /run/bootah-media.done
-echo 'Bootah LiveKit: original ISO available at /dev/nbd0' >/dev/console
-"#;

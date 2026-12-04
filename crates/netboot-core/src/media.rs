@@ -186,6 +186,10 @@ pub(crate) fn asset(name: &str) -> Option<PathBuf> {
     if let Ok(p) = std::env::current_exe()
         && let Some(parent) = p.parent()
     {
+        #[cfg(target_os = "macos")]
+        if parent.ends_with("Contents/MacOS") && let Some(contents) = parent.parent() {
+            dirs.push(contents.join("Resources/assets"));
+        }
         dirs.push(parent.join("assets"));
     }
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
@@ -825,6 +829,18 @@ fn import_inner(
         }
         Ok(ImportResult { profiles, warnings })
     })();
+    #[cfg(target_os = "ios")]
+    let result = result.and_then(|mut imported| {
+        let before = imported.profiles.len();
+        imported.profiles.retain(crate::ios::supports_profile);
+        if imported.profiles.is_empty() {
+            return Err("This image has no boot profile supported on iOS".into());
+        }
+        if imported.profiles.len() < before {
+            imported.warnings.push("Skipped boot profiles with architectures unsupported on iOS".into());
+        }
+        Ok(imported)
+    });
     if result.is_err() {
         let _ = fs::remove_dir_all(&root);
     }

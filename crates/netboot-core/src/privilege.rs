@@ -53,23 +53,23 @@ mod linux {
             "ethernet" => crate::raw::open_packet(&args[2])?,
             "udp" => {
                 let address = args[2]
-                    .parse::<std::net::SocketAddrV4>()
+                    .parse::<std::net::SocketAddr>()
                     .map_err(|e| e.to_string())?;
-                if !matches!(address.port(), 67 | 69 | 111 | 4011) {
+                if !(matches!(address.port(), 67 | 69 | 111 | 4011) || (address.is_ipv6() && address.port() == 547)) {
                     return Err("Unsupported privileged UDP port".into());
                 }
-                std::net::UdpSocket::bind(address)
+                crate::ipv6::bind_udp(address)
                     .map_err(|e| e.to_string())?
                     .into()
             }
             "tcp" => {
                 let address = args[2]
-                    .parse::<std::net::SocketAddrV4>()
+                    .parse::<std::net::SocketAddr>()
                     .map_err(|e| e.to_string())?;
                 if !matches!(address.port(), 80 | 111 | 139 | 445) {
                     return Err("Unsupported privileged TCP port".into());
                 }
-                std::net::TcpListener::bind(address)
+                crate::ipv6::bind_tcp(address)
                     .map_err(|e| e.to_string())?
                     .into()
             }
@@ -241,13 +241,14 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{configure, helper, permission_hint, request};
 
-pub async fn udp(address: (std::net::Ipv4Addr, u16)) -> Result<tokio::net::UdpSocket, String> {
-    match tokio::net::UdpSocket::bind(address).await {
+pub async fn udp(address: impl Into<std::net::SocketAddr>) -> Result<tokio::net::UdpSocket, String> {
+    let address = address.into();
+    match crate::ipv6::udp(address).await {
         Ok(socket) => Ok(socket),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let bind_error = format!("UDP {}: {e}", std::net::SocketAddrV4::new(address.0, address.1));
-            let address = std::net::SocketAddrV4::new(address.0, address.1).to_string();
+            let bind_error = format!("UDP {}: {e}", address);
+            let address = address.to_string();
             let fd = tokio::task::spawn_blocking(move || platform_request("udp", &address))
                 .await
                 .map_err(|error| format!("{bind_error}\n{error}"))?
@@ -257,20 +258,21 @@ pub async fn udp(address: (std::net::Ipv4Addr, u16)) -> Result<tokio::net::UdpSo
             tokio::net::UdpSocket::from_std(socket).map_err(|e| format!("Register authorized UDP socket: {e}"))
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
-            "UDP {}: {e}\n{}", std::net::SocketAddrV4::new(address.0, address.1), port_guidance()
+            "UDP {}: {e}\n{}", address, port_guidance()
         )),
-        Err(e) => Err(format!("UDP {}: {e}", std::net::SocketAddrV4::new(address.0, address.1))),
+        Err(e) => Err(format!("UDP {}: {e}", address)),
     }
 }
 
 /// The Linux privileged helper allows the RPC mapper and RIS SMB listeners.
-pub async fn tcp(address: (std::net::Ipv4Addr, u16)) -> Result<tokio::net::TcpListener, String> {
-    match tokio::net::TcpListener::bind(address).await {
+pub async fn tcp(address: impl Into<std::net::SocketAddr>) -> Result<tokio::net::TcpListener, String> {
+    let address = address.into();
+    match crate::ipv6::tcp(address).await {
         Ok(listener) => Ok(listener),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let bind_error = format!("TCP {}: {e}", std::net::SocketAddrV4::new(address.0, address.1));
-            let address = std::net::SocketAddrV4::new(address.0, address.1).to_string();
+            let bind_error = format!("TCP {}: {e}", address);
+            let address = address.to_string();
             let fd = tokio::task::spawn_blocking(move || platform_request("tcp", &address))
                 .await
                 .map_err(|error| format!("{bind_error}\n{error}"))?
@@ -280,9 +282,9 @@ pub async fn tcp(address: (std::net::Ipv4Addr, u16)) -> Result<tokio::net::TcpLi
             tokio::net::TcpListener::from_std(listener).map_err(|e| format!("Register authorized TCP listener: {e}"))
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
-            "TCP {}: {e}\n{}", std::net::SocketAddrV4::new(address.0, address.1), port_guidance()
+            "TCP {}: {e}\n{}", address, port_guidance()
         )),
-        Err(e) => Err(format!("TCP {}: {e}", std::net::SocketAddrV4::new(address.0, address.1))),
+        Err(e) => Err(format!("TCP {}: {e}", address)),
     }
 }
 

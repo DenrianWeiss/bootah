@@ -1285,16 +1285,22 @@ pub async fn start(
     start_mode(state, bind_ip, port, credentials, false).await
 }
 pub async fn start_mode(state: Shared, bind_ip: Ipv4Addr, port: u16, credentials: Credentials, automatic: bool) -> std::result::Result<Vec<tokio::task::JoinHandle<()>>, String> {
-    let listener = crate::privilege::tcp((bind_ip, port))
-        .await
-        .map_err(|e| format!("SMB2 {port}: {e}"))?;
+    let mut settings = state.lock().unwrap().config.settings.clone();
+    settings.bind_ip = bind_ip;
+    let mut listeners = Vec::new();
+    for address in crate::ipv6::listen_addresses(&settings, port) {
+        listeners.push(crate::privilege::tcp(address).await.map_err(|e| format!("SMB2 {port}: {e}"))?);
+    }
     let mut tasks = Vec::new();
-    if automatic && port == 445 {
+    if automatic && port == 445 && !settings.server_ip.is_unspecified() {
         if let Ok(netbios) = crate::privilege::tcp((bind_ip, 139)).await {
             tasks.push(tokio::spawn(crate::smb1::run(state.clone(), netbios, true)));
         }
     }
     let guid = *uuid::Uuid::new_v4().as_bytes();
+    for listener in listeners {
+    let state = state.clone();
+    let credentials = credentials.clone();
     tasks.push(tokio::spawn(async move {
         let mut clients = JoinSet::new();
         loop {
@@ -1307,6 +1313,7 @@ pub async fn start_mode(state: Shared, bind_ip: Ipv4Addr, port: u16, credentials
             }
         }
     }));
+    }
     Ok(tasks)
 }
 
@@ -1324,7 +1331,10 @@ mod tests {
         for id in ["allowed", "other"] {
             config.profiles.push(serde_json::from_value(serde_json::json!({"id":id,"name":id,"architecture":"x64","kind":"windows","root":root})).unwrap());
         }
-        Arc::new(Mutex::new(Store { portmap_sender: Default::default(), boot_addresses: Default::default(),
+        Arc::new(Mutex::new(Store {
+            #[cfg(target_os = "ios")]
+            hidden_profiles: vec![],
+            portmap_sender: Default::default(), boot_addresses: Default::default(),
             config,
             events: vec![],
             path: root.join("unused-state"),

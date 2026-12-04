@@ -68,7 +68,7 @@ fn wim(command: &mut Command) -> Result<(), String> {
     }
     Ok(())
 }
-fn wim_command() -> Command {
+pub(crate) fn wim_command() -> Command {
     Command::new(std::env::var_os("BOOTAH_WIMLIB_IMAGEX").unwrap_or_else(|| "wimlib-imagex".into()))
 }
 
@@ -263,9 +263,9 @@ pub fn prepare_windows_wim(profile: &Profile, settings: &Settings) -> Result<(),
     }
     let url = format!(
         "http://{}:{}/boot/{}/bootah-setup.cmd",
-        settings.server_ip, settings.http_port, profile.id
+        settings.server_host(), settings.http_port, profile.id
     );
-    let root = profile.root.join("bootah-native");
+    let root = profile.root.join(if settings.prefer_ipv6 { "bootah-native/ipv6" } else { "bootah-native" });
     let helper_name = format!("bootah-native-{}.exe", profile.architecture);
     let helper = crate::media::asset(&helper_name).ok_or_else(|| {
         format!("Missing native WinPE helper: {helper_name}")
@@ -358,7 +358,7 @@ pub fn grub(
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let base = format!("(tftp,{})", settings.server_ip);
+    let base = format!("(tftp,{})", settings.server_host());
     Some(format!("set timeout=0\nset default=0\nmenuentry 'Bootah Secure Boot' {{\n linux {} {args}\n initrd {}\n}}\n", quote(&format!("{base}/{}", profile.kernel)), quote(&format!("{base}/{}", profile.initrd))).into_bytes())
 }
 
@@ -427,8 +427,8 @@ mod tests {
     }
 }
 
-pub fn resource_name<'a>(profile: &Profile, name: &'a str) -> &'a str {
+pub fn resource_name<'a>(profile: &Profile, name: &'a str, settings: &Settings) -> &'a str {
     if enabled(profile) && profile.kind == "windows" && name.eq_ignore_ascii_case(&profile.initrd) {
-        "bootah-native/boot.wim"
+        if settings.prefer_ipv6 { "bootah-native/ipv6/boot.wim" } else { "bootah-native/boot.wim" }
     } else { name }
 }

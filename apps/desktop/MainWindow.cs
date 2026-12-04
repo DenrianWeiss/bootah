@@ -75,7 +75,7 @@ public class MainWindow : Window {
         var selector=new ComboBox{ItemsSource=options,SelectedIndex=Math.Max(0,Array.FindIndex(options,p=>p.Id==device.ProfileId)),MinWidth=190,MaxWidth=260,HorizontalAlignment=HorizontalAlignment.Right};
         selector.SelectionChanged+=async (_,_)=>{if(selector.SelectedItem is not Profile selected||selected.Id==device.ProfileId)return;await Run(async()=>{var changed=device with{ProfileId=string.IsNullOrEmpty(selected.Id)?null:selected.Id};await api.Send("/api/devices",changed);await Refresh();});};
         var row=new Grid{ColumnDefinitions=new ColumnDefinitions("*,Auto"),Margin=new Thickness(20,14)};
-        row.Children.Add(new StackPanel{Spacing=5,Children={new TextBlock{Text=string.IsNullOrWhiteSpace(device.Name)?(string.IsNullOrWhiteSpace(device.Mac)?device.Ip??Tr("IP binding"):device.Mac):device.Name,FontSize=16,FontWeight=Avalonia.Media.FontWeight.SemiBold},new TextBlock{Text=string.Join("  ",new[]{device.Ip,device.Architecture,device.Model}.Where(x=>!string.IsNullOrWhiteSpace(x))),FontSize=12,Opacity=.65}}});
+        row.Children.Add(new StackPanel{Spacing=5,Children={new TextBlock{Text=string.IsNullOrWhiteSpace(device.Name)?(string.IsNullOrWhiteSpace(device.Mac)?device.Address??Tr("IP binding"):device.Mac):device.Name,FontSize=16,FontWeight=Avalonia.Media.FontWeight.SemiBold},new TextBlock{Text=string.Join("  ",new[]{device.Address,device.Architecture,device.Model}.Where(x=>!string.IsNullOrWhiteSpace(x))),FontSize=12,Opacity=.65}}});
         Grid.SetColumn(selector,1);row.Children.Add(selector);
         return new Border{Child=row,CornerRadius=new CornerRadius(10),Background=Tone("#FFFFFF","#282D36"),Margin=new Thickness(0,0,0,8)};
     }
@@ -217,7 +217,7 @@ public class MainWindow : Window {
         await api.Send($"/api/device-conflicts/{Uri.EscapeDataString(conflict.Id)}",new{accept});
     }
     async Task EditToken(){var form=new FormWindow(Tr("Management token"));var input=form.Text(Tr("Management token"),App.ApiToken??"");input.PasswordChar='●';var save=form.Check(Tr("Save token securely"),true);if(await form.ShowDialog<bool>(this)){App.ApiToken=input.Text?.Trim();var endpoint=Environment.GetEnvironmentVariable("NETBOOT_API")!;if(save.IsChecked==true&&!string.IsNullOrEmpty(App.ApiToken)){if(!TokenStore.Save(endpoint,App.ApiToken)){TokenStore.Remove(endpoint);await ShowFailure(Tr("Could not save the token securely; it will be used for this session only"));}}else TokenStore.Remove(endpoint);await Refresh();}}
-    async Task EditDevice(Device? source){if(current==null)return;var d=source is null?new Device():source with{};var form=new FormWindow(Tr("Devices"));form.Note(Tr("Enter a MAC or IP address"));var mac=form.Text("MAC",d.Mac);var ip=form.Text("IP",d.Ip??"");var name=form.Text(Tr("Name"),d.Name);var model=form.Text(Tr("Model"),d.Model);var options=new[]{new Profile{Name=Tr("Unassigned")}}.Concat(current.Profiles).ToArray();var profiles=form.Choose(Tr("Boot image"),options,Array.FindIndex(options,p=>p.Id==d.ProfileId));if(await form.ShowDialog<bool>(this)){if(string.IsNullOrWhiteSpace(mac.Text)&&string.IsNullOrWhiteSpace(ip.Text))throw new Exception(Tr("Enter a MAC or IP address"));d.Name=name.Text??"";d.Mac=mac.Text?.Trim()??"";d.Ip=string.IsNullOrWhiteSpace(ip.Text)?null:ip.Text.Trim();d.Model=model.Text??"";d.ProfileId=(profiles.SelectedItem as Profile)?.Id;if(d.ProfileId=="")d.ProfileId=null;await api.Send("/api/devices",d);await Refresh();}}
+    async Task EditDevice(Device? source){if(current==null)return;var d=source is null?new Device():source with{};var form=new FormWindow(Tr("Devices"));form.Note(Tr("Enter a MAC or IP address"));var mac=form.Text("MAC",d.Mac);var ip=form.Text("IP",d.Address??"");var name=form.Text(Tr("Name"),d.Name);var model=form.Text(Tr("Model"),d.Model);var options=new[]{new Profile{Name=Tr("Unassigned")}}.Concat(current.Profiles).ToArray();var profiles=form.Choose(Tr("Boot image"),options,Array.FindIndex(options,p=>p.Id==d.ProfileId));if(await form.ShowDialog<bool>(this)){if(string.IsNullOrWhiteSpace(mac.Text)&&string.IsNullOrWhiteSpace(ip.Text))throw new Exception(Tr("Enter a MAC or IP address"));d.Name=name.Text??"";d.Mac=mac.Text?.Trim()??"";if(ip.Text?.Trim()==d.Address){}else if(ip.Text?.Contains(':')==true){d.Ip=null;d.Ipv6=[ip.Text.Trim()];}else{d.Ip=string.IsNullOrWhiteSpace(ip.Text)?null:ip.Text.Trim();d.Ipv6=[];}d.Model=model.Text??"";d.ProfileId=(profiles.SelectedItem as Profile)?.Id;if(d.ProfileId=="")d.ProfileId=null;await api.Send("/api/devices",d);await Refresh();}}
     async Task EditProfile(Profile? source){
         var p=source is null?new Profile{Id=Guid.NewGuid().ToString("N")}:source with{};
         if(source is not null && p.SecureBoot?.Eligible==true)p.SecureBoot=await api.SecureBoot(p.Id);
@@ -254,9 +254,9 @@ public class MainWindow : Window {
         }
         f.BeginAdvanced(Tr("Advanced settings"));
         var arch=f.Text(Tr("Architecture"),p.Architecture);arch.IsReadOnly=secured;
-        var kindKeys=new[]{"linux","bsd","windows","windows-pe-iso","windows-ris","fit","raw","solaris"};
-        var kind=f.Choose(Tr("Type"),kindKeys.Select(k=>k=="windows-pe-iso"?Tr("Windows PE ISO"):k).ToArray(),Array.IndexOf(kindKeys,p.Kind));kind.IsEnabled=!secured;
-        if(source is null)kind.SelectionChanged+=(_,_)=>parameterGroup.IsVisible=kind.SelectedIndex>=0&&kindKeys[kind.SelectedIndex]!="windows-pe-iso";
+        var kindKeys=new[]{"linux","bsd","windows","windows-pe-iso","windows-nt5-pe","windows-ris","fit","raw","solaris"};
+        var kind=f.Choose(Tr("Type"),kindKeys.Select(k=>k=="windows-pe-iso"?Tr("Windows PE ISO"):k=="windows-nt5-pe"?Tr("Windows XP PE"):k).ToArray(),Array.IndexOf(kindKeys,p.Kind));kind.IsEnabled=!secured;
+        if(source is null)kind.SelectionChanged+=(_,_)=>parameterGroup.IsVisible=kind.SelectedIndex>=0&&kindKeys[kind.SelectedIndex] is not ("windows-pe-iso" or "windows-nt5-pe");
         var root=f.Text(Tr("Directory"),p.Root);root.IsReadOnly=secured;
         var kernel=f.Text(Tr("Kernel / bootloader"),p.Kernel);kernel.IsReadOnly=secured;
         var initrd=f.Text("Initrd",p.Initrd);initrd.IsReadOnly=secured;
@@ -310,7 +310,13 @@ public class MainWindow : Window {
         }
         var showSelector=current.Network?.ShowInterfaceSelector==true;
         var picker=showSelector?f.Choose(Tr("Interface and IPv4"),choices,selected):null;
-        var address=f.Text(Tr("Server IPv4"),settings["server_ip"]!.ToString());
+        var activeInterfaces=(current.Network?.Interfaces??[]).Where(i=>i.Up).ToArray();
+        var ipv4Addresses=activeInterfaces.SelectMany(i=>i.Addresses).Select(a=>a.Ip).Distinct().ToArray();
+        var ipv6Addresses=activeInterfaces.SelectMany(i=>i.Ipv6Addresses??[]).Distinct().ToArray();
+        var address=new TextBox{Text=settings["server_ip"]!.ToString()};
+        var ipv4Picker=ipv4Addresses.Length>0?f.Choose(Tr("Server IPv4"),new[]{Tr("None")}.Concat(ipv4Addresses).ToArray(),Array.IndexOf(ipv4Addresses,address.Text)+1):null;
+        var ipv6Picker=ipv6Addresses.Length>0?f.Choose(Tr("Server IPv6"),new[]{Tr("None")}.Concat(ipv6Addresses).ToArray(),Array.IndexOf(ipv6Addresses,settings["server_ipv6"]?.ToString())+1):null;
+        var discovery=ipv6Picker is null?null:f.Check(Tr("IPv6 boot discovery"),settings["dhcpv6_enabled"]?.GetValue<bool>()??false);
         var subnet=f.Text(Tr("Subnet mask"),settings["subnet"]!.ToString());
         f.Section(Tr("Boot services"));
         var automatic=f.Check(Tr("Detect DHCP automatically"),settings["dhcp_auto"]?.GetValue<bool>()??false);
@@ -324,20 +330,30 @@ public class MainWindow : Window {
         void PoolMode(){pool.IsVisible=dhcp.IsChecked==true && automatic.IsChecked!=true;}
         dhcp.IsCheckedChanged+=(_,_)=>PoolMode();automatic.IsCheckedChanged+=(_,_)=>PoolMode();PoolMode();
         f.BeginAdvanced(Tr("Advanced settings"));
-        var bind=f.Text(Tr("Listen IPv4"),settings["bind_ip"]!.ToString());
+        var bind=new TextBox{Text=settings["bind_ip"]!.ToString()};
         var iface=showSelector?f.Text(Tr("Network adapter"),settings["interface"]!.ToString()):new TextBox{Text=settings["interface"]!.ToString()};
         var mac=f.Text(Tr("Adapter MAC"),settings["server_mac"]!.ToString());
         var ethernet=f.Check(Tr("Ethernet protocols"),settings["ethernet_enabled"]!.GetValue<bool>());
-        if(picker is not null)picker.SelectionChanged+=(_,_)=>{if(picker.SelectedItem is NetworkChoice c){iface.Text=c.Interface?.Id??"";if(c.Interface is not null){mac.Text=c.Interface.Mac;ethernet.IsChecked=true;}if(c.Address is not null){address.Text=bind.Text=c.Address.Ip;subnet.Text=c.Address.Subnet;}}};
+        if(picker is not null)picker.SelectionChanged+=(_,_)=>{if(picker.SelectedItem is NetworkChoice c){iface.Text=c.Interface?.Id??"";if(c.Interface is not null){mac.Text=c.Interface.Mac;ethernet.IsChecked=true;}if(c.Address is not null){address.Text=bind.Text=c.Address.Ip;if(ipv4Picker is not null)ipv4Picker.SelectedIndex=Array.IndexOf(ipv4Addresses,c.Address.Ip)+1;subnet.Text=c.Address.Subnet;}}};
+        if(ipv4Picker is not null)ipv4Picker.SelectionChanged+=(_,_)=>{
+            if(ipv4Picker.SelectedIndex>0){var ip=ipv4Addresses[ipv4Picker.SelectedIndex-1];var adapter=activeInterfaces.FirstOrDefault(i=>i.Addresses.Any(a=>a.Ip==ip));
+                if(adapter is not null){iface.Text=adapter.Id;mac.Text=adapter.Mac;subnet.Text=adapter.Addresses.First(a=>a.Ip==ip).Subnet;}}
+        };
         recheck.Click+=async(_,_)=>{
             f.SetBusy(true);recheck.IsEnabled=false;recheck.Content=Tr("Detecting…");
             try{await CheckNetwork(true);RenderReport();}
             finally{f.SetBusy(false);recheck.IsEnabled=true;recheck.Content=Tr("Recheck");}
         };
         if(await f.ShowDialog<bool>(this)){
-            settings["server_ip"]=address.Text;settings["bind_ip"]=bind.Text;settings["pool_start"]=start.Text;settings["pool_end"]=end.Text;settings["subnet"]=subnet.Text;
+            var v4=ipv4Picker?.SelectedIndex>0?ipv4Addresses[ipv4Picker.SelectedIndex-1]:"0.0.0.0";
+            var v6=ipv6Picker?.SelectedIndex>0?ipv6Addresses[ipv6Picker.SelectedIndex-1]:null;
+            settings["server_ip"]=v4;settings["bind_ip"]=v4;
+            settings["server_ipv6"]=v6;settings["bind_ipv6"]=null;
+            settings["ipv6_interface"]=activeInterfaces.FirstOrDefault(i=>(i.Ipv6Addresses??[]).Contains(v6??""))?.Ipv6Index??0;
+            settings["dhcpv6_enabled"]=discovery?.IsChecked==true && v6 is not null;settings["pool_start"]=start.Text;settings["pool_end"]=end.Text;settings["subnet"]=subnet.Text;
             settings["dhcp_auto"]=automatic.IsChecked==true;settings["dhcp_enabled"]=automatic.IsChecked!=true&&dhcp.IsChecked==true;settings["proxy_dhcp_enabled"]=automatic.IsChecked!=true&&proxy.IsChecked==true;
             settings["interface"]=iface.Text;settings["server_mac"]=mac.Text;settings["ethernet_enabled"]=ethernet.IsChecked==true;
+            if(v4=="0.0.0.0"){settings["dhcp_auto"]=false;settings["dhcp_enabled"]=false;settings["proxy_dhcp_enabled"]=false;settings["ethernet_enabled"]=false;}
             await api.Send("/api/settings",settings,HttpMethod.Put);await CheckNetwork(false);await Refresh();
         }
     }

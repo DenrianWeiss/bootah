@@ -8,6 +8,9 @@ public record Device {
     public string Id {get;set;} = "";
     public string Mac {get;set;} = "";
     public string? Ip {get;set;}
+    public string[] Ipv6 {get;set;} = [];
+    public string Duid {get;set;} = "";
+    [JsonIgnore] public string? Address => Ip ?? Ipv6.FirstOrDefault();
     public string Name {get;set;} = "";
     public string Model {get;set;} = "";
     public string Architecture {get;set;} = "unknown";
@@ -16,7 +19,7 @@ public record Device {
     public string Uuid {get;set;} = "";
     public string? ProfileId {get;set;}
     public long LastSeen {get;set;}
-    public override string ToString() => $"{(Name.Length>0?Name:Mac)}  {Ip}  {Architecture}";
+    public override string ToString() => $"{(Name.Length>0?Name:Mac)}  {Address}  {Architecture}";
 }
 public record Profile {
     public string Id {get;set;} = "";
@@ -53,7 +56,7 @@ public record ManualBoot {
 }
 public record AutomationSelection(string Method,string Filename,string ProfileId);
 public record NetworkAddress(string Ip,string Subnet);
-public record NetworkInterfaceInfo(string Id,string Name,string Mac,bool Up,bool Physical,NetworkAddress[] Addresses,string[] DhcpServers,string Source);
+public record NetworkInterfaceInfo(string Id,string Name,string Mac,bool Up,bool Physical,NetworkAddress[] Addresses,string[] DhcpServers,string Source,string[]? Ipv6Addresses=null,uint Ipv6Index=0);
 public record NetworkReport(NetworkInterfaceInfo[] Interfaces,string Selected,NetworkAddress? Address,string Status,string Source,string[] Servers,string Detail,long CheckedAt,bool ShowInterfaceSelector=false) {
     public string Summary => string.Join("  ",new[]{Strings.Tr(Status),Selected,string.Join(", ",Servers)}.Where(s=>!string.IsNullOrEmpty(s)));
 }

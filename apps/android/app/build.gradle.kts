@@ -6,7 +6,7 @@ val versions = JsonSlurper().parse(versionsFile) as Map<*, *>
 val androidVersion = versions["android"] as Map<*, *>
 val displayVersion = androidVersion["display"] as String
 val internalVersion = (androidVersion["build"] as Number).toInt()
-require(displayVersion.matches(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)"))) { "Invalid Android display version" }
+require(displayVersion.matches(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:\\.(0|[1-9][0-9]*))?"))) { "Invalid Android display version" }
 require(internalVersion in 1..65534 && displayVersion.split('.').all { it.toIntOrNull()?.let { n -> n <= 65534 } == true }) { "Invalid Android version component or build" }
 android {
     namespace = "work.permutation.bootah"

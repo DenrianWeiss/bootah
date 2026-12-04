@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,6 +11,15 @@ use std::{
 pub struct Settings {
     pub server_ip: Ipv4Addr,
     pub bind_ip: Ipv4Addr,
+    pub server_ipv6: Option<Ipv6Addr>,
+    pub bind_ipv6: Option<Ipv6Addr>,
+    pub ipv6_interface: u32,
+    pub dhcpv6_enabled: bool,
+    pub dhcpv6_port: u16,
+    #[serde(skip)]
+    pub prefer_ipv6: bool,
+    #[serde(skip)]
+    pub boot_token: Option<String>,
     pub interface: String,
     pub server_mac: String,
     pub boot_transport: String,
@@ -34,6 +43,13 @@ impl Default for Settings {
         Self {
             server_ip: Ipv4Addr::new(192, 168, 50, 1),
             bind_ip: Ipv4Addr::UNSPECIFIED,
+            server_ipv6: None,
+            bind_ipv6: None,
+            ipv6_interface: 0,
+            dhcpv6_enabled: false,
+            dhcpv6_port: 547,
+            prefer_ipv6: false,
+            boot_token: None,
             interface: String::new(),
             server_mac: String::new(),
             boot_transport: "http".into(),
@@ -52,6 +68,29 @@ impl Default for Settings {
             ris_smb_port: 445,
             smb_mode: "auto".into(),
         }
+    }
+}
+impl Settings {
+    pub fn server_address(&self) -> IpAddr {
+        if (self.prefer_ipv6 || self.server_ip.is_unspecified()) && let Some(ip) = self.server_ipv6 {
+            return ip.into();
+        }
+        self.server_ip.into()
+    }
+
+    pub fn server_host(&self) -> String {
+        if (self.prefer_ipv6 || self.server_ip.is_unspecified())
+            && let Some(ip) = self.server_ipv6
+        {
+            return format!("[{ip}]");
+        }
+        self.server_ip.to_string()
+    }
+
+    pub fn for_client(&self, ip: IpAddr) -> Self {
+        let mut settings = self.clone();
+        settings.prefer_ipv6 = ip.is_ipv6();
+        settings
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -109,6 +148,8 @@ pub struct Device {
     pub id: String,
     pub mac: String,
     pub ip: Option<Ipv4Addr>,
+    pub ipv6: Vec<Ipv6Addr>,
+    pub duid: String,
     pub name: String,
     pub model: String,
     pub architecture: String,
@@ -123,6 +164,9 @@ pub struct Device {
 #[serde(default)]
 pub struct Config {
     pub settings: Settings,
+    pub dhcpv6_server_id: String,
+    #[serde(skip)]
+    pub ipv6_boot_grants: BTreeMap<String, (String, String, u64)>,
     pub devices: Vec<Device>,
     pub profiles: Vec<Profile>,
     pub default_profiles: BTreeMap<String, String>,
@@ -159,6 +203,8 @@ pub struct Event {
     pub message: String,
 }
 pub struct Store {
+    #[cfg(target_os = "ios")]
+    pub(crate) hidden_profiles: Vec<Profile>,
     pub portmap_sender: std::sync::Weak<std::net::UdpSocket>,
     pub boot_addresses: BTreeMap<Ipv4Addr, (String, u64)>,
     pub config: Config,
@@ -280,7 +326,17 @@ impl Store {
         {
             config.settings.interface = crate::network::windows_capture_id(&config.settings.interface);
         }
+        #[cfg(target_os = "ios")]
+        let hidden_profiles = {
+            let (supported, hidden) = std::mem::take(&mut config.profiles)
+                .into_iter()
+                .partition(crate::ios::supports_profile);
+            config.profiles = supported;
+            hidden
+        };
         Ok(Arc::new(Mutex::new(Self {
+            #[cfg(target_os = "ios")]
+            hidden_profiles,
             portmap_sender: Default::default(),
             boot_addresses: BTreeMap::new(),
             config,
@@ -289,14 +345,34 @@ impl Store {
         })))
     }
     pub fn save(&self) -> Result<(), String> {
+        let config = &self.config;
+        #[cfg(target_os = "ios")]
+        let config = {
+            let mut config = config.clone();
+            config.profiles.extend(self.hidden_profiles.iter().cloned());
+            config
+        };
         let temporary = self.path.with_extension("json.tmp");
         std::fs::write(
             &temporary,
-            serde_json::to_vec_pretty(&self.config).map_err(|e| e.to_string())?,
+            serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
         std::fs::rename(temporary, &self.path).map_err(|e| e.to_string())
     }
+    pub fn export_events(&self) -> Result<String, String> {
+        let path = self.path.with_extension("events.jsonl");
+        let mut events = String::new();
+        for file in [path.with_extension("jsonl.1"), path] {
+            match std::fs::read_to_string(file) {
+                Ok(contents) => events.push_str(&contents),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(events)
+    }
+
     pub fn clear_events(&mut self) -> Result<(), String> {
         let path = self.path.with_extension("events.jsonl");
         for file in [path.with_extension("jsonl.1"), path] {
@@ -653,12 +729,26 @@ impl Store {
         let mac = observed?;
         self.config.devices.iter().find(|d| d.mac == mac)
     }
+    pub fn device_for_address(&self, address: IpAddr) -> Option<&Device> {
+        match address {
+            IpAddr::V4(ip) => self.device_for(ip),
+            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(ip) => self.device_for(ip),
+                None => self.config.devices.iter().find(|d| d.ipv6.contains(&ip)),
+            },
+        }
+    }
     pub fn profile_for(&self, address: Ipv4Addr) -> Option<Profile> {
-        let device = self.device_for(address)?;
+        self.profile_for_address(address.into())
+    }
+    pub fn profile_for_address(&self, address: IpAddr) -> Option<Profile> {
+        let device = self.device_for_address(address)?;
         let id = device
             .profile_id
             .as_ref()
-            .or_else(|| self.config.default_profiles.get(&device.architecture))?;
+            .or_else(|| self.config.default_profiles.get(&device.architecture))
+            .or_else(|| device.architecture.strip_suffix("-http")
+                .and_then(|arch| self.config.default_profiles.get(&format!("{arch}-efi"))))?;
         self.config.profiles.iter().find(|p| &p.id == id).cloned()
     }
 }
@@ -902,7 +992,7 @@ mod firmware_catalog_tests {
         for (source, marker, end) in [
             (include_str!("../../../apps/macos/Sources/Netboot/Netboot.swift"), "static let all:Set<String> = [", ']'),
             (include_str!("../../../apps/desktop/MainWindow.cs"), "static readonly HashSet<string> FirmwareKeys=[", ']'),
-            (include_str!("../../../apps/android/app/src/main/java/work/premutation/bootah/MainActivity.kt"), "private val firmwareKeys=setOf(", ')'),
+            (include_str!("../../../apps/android/app/src/main/java/work/permutation/bootah/MainActivity.kt"), "private val firmwareKeys=setOf(", ')'),
         ] {
             let list = source.split_once(marker).unwrap().1.split_once(end).unwrap().0;
             let keys: std::collections::BTreeSet<_> = list.split('"').skip(1).step_by(2).collect();

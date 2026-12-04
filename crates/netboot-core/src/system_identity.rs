@@ -10,6 +10,7 @@ pub fn detect(source: &Path, profiles: &[Profile]) -> (String, String) {
             ".treeinfo",
             "README.diskdefines",
             "etc/os-release",
+            "config.isoclient",
             "sources/idwbinfo.txt",
             "sources/cversion.ini",
         ] {
@@ -40,6 +41,7 @@ pub fn detect(source: &Path, profiles: &[Profile]) -> (String, String) {
         profile.map(|p| p.name.as_str()).unwrap_or("")
     )
     .to_ascii_lowercase();
+    if kind == "windows-nt5-pe" { return ("windowsxp".into(), "Windows XP PE".into()); }
     if kind == "windows" || kind == "windows-pe-iso" || kind == "windows-ris" {
         let text = format!("{evidence} {fallback}").replace(['_', '-'], " ");
         let version = if text.contains("server 2025") {
@@ -81,6 +83,7 @@ pub fn detect(source: &Path, profiles: &[Profile]) -> (String, String) {
         [
             ("linux mint", "linuxmint", "Linux Mint"),
             ("linuxmint", "linuxmint", "Linux Mint"),
+            ("openruyi", "linux", "openRuyi"),
             ("opensuse", "opensuse", "openSUSE"),
             ("suse linux", "opensuse", "SUSE Linux"),
             ("almalinux", "almalinux", "AlmaLinux"),

@@ -252,7 +252,7 @@ pub fn remember_defaults(profiles: &[Profile]) -> Result<(), String> {
     Ok(())
 }
 pub fn editable(p: &Profile) -> bool {
-    !(p.kind == "windows-pe-iso" && !crate::native_uefi::enabled(p)
+    !(p.kind == "windows-nt5-pe" || p.kind == "windows-pe-iso" && !crate::native_uefi::enabled(p)
         || p.kind == "bsd" && crate::secure_boot::enabled(p))
 }
 pub fn parameter_info(

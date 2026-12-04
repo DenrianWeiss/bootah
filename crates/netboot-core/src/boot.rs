@@ -46,7 +46,7 @@ pub fn manual_boot(profile: &Profile, settings: &Settings, chinese: bool) -> Man
     match profile.architecture.as_str() {
         "alpha" => alpha(profile, settings, chinese),
         arch if arch.starts_with("sparc") => openbios(profile, settings, chinese),
-        "ia64" => ia64(profile, chinese),
+        "ia64" => ia64(chinese),
         "hppa" | "hppa64" => palo(profile, chinese),
         "mips" | "mipsel" => sgi(chinese),
         "powerpc-of" | "powerpc-epapr" | "power-opal" | "ppc" | "ppc64" | "ppc64le" => {
@@ -85,27 +85,13 @@ fn uboot_manual(profile: &Profile, settings: &Settings, chinese: bool) -> Manual
     let riscv =
         profile.architecture == "riscv64" && profile.kind == "linux" && !profile.initrd.is_empty();
     let mut notes = Vec::new();
-    if !riscv {
-        notes.push(note(chinese, "`pxe get` reads the generated PXE/extlinux entry and `pxe boot` runs it."));
-    }
-    notes.push(note(chinese, "Board-specific DTB, load addresses and the `fdt_addr` variable must match the device; `setenv fdt_addr ${fdtcontroladdr}` is only valid where the firmware provides it."));
-    if profile.kind == "fit" {
-        notes.push(note(chinese, "FIT profiles use `tftpboot` and `bootm`; the load address must match the board memory map."));
-    }
-    if !profile.arguments.is_empty() {
-        if riscv || profile.kind == "fit" {
-            notes.push(note(chinese, "Kernel parameters are assigned to U-Boot `bootargs` before `booti`/`bootm`."));
-        } else {
-            notes.push(note(chinese, "The generated PXE/extlinux entry passes profile arguments through its `APPEND` line."));
-        }
-    }
     if settings.tftp_port != 69 {
         notes.push(note(chinese, "The firmware must support `tftpdstp` for the non-standard TFTP port {port}.").replace("{port}", &settings.tftp_port.to_string()));
     }
     let verified = profile.architecture.ends_with("-uboot")
         || profile.boot_files.keys().any(|key| key.ends_with("-uboot"));
     if riscv {
-        notes.push(note(chinese, "Debian RISC-V netboot `linux` is a PE/EFI image. Use `booti`; raw initrds require the downloaded size (`${filesize}`). `bootefi` has no initrd argument. Load addresses must match the board."));
+        notes.push(note(chinese, "Debian RISC-V netboot `linux` is a PE/EFI image. Use `booti`; raw initrds require the downloaded size (`${filesize}`). `bootefi` has no initrd argument."));
     }
     let commands = if riscv {
         let mut lines = vec![
@@ -264,14 +250,11 @@ fn openbios(profile: &Profile, settings: &Settings, chinese: bool) -> ManualBoot
     };
     manual("openbios", "SPARC OpenBIOS", "documented", commands, notes)
 }
-fn ia64(profile: &Profile, chinese: bool) -> ManualBoot {
-    let mut notes = vec![
+fn ia64(chinese: bool) -> ManualBoot {
+    let notes = vec![
         note(chinese, "IA64 ELILO netboot is started from the EFI firmware network boot option: firmware PXE/DHCP loads `elilo.efi`, then ELILO reads `elilo-ia64.conf`, the kernel and initrd from the same TFTP directory."),
         note(chinese, "An EFI shell can configure the network with `ifconfig -s eth0 dhcp`, but the standard EFI shell has no command that starts a PXE/ELILO network boot."),
     ];
-    if profile.boot_files.contains_key("ia64") {
-        notes.push(note(chinese, "This profile already prepares `elilo.efi` and `elilo-ia64.conf` for TFTP."));
-    }
     manual("efi", "IA64 EFI/ELILO", "unavailable", "", notes)
 }
 fn palo(profile: &Profile, chinese: bool) -> ManualBoot {
@@ -306,19 +289,20 @@ fn openfirmware(profile: &Profile, chinese: bool) -> ManualBoot {
     )
 }
 pub(crate) fn http_root(settings: &Settings, profile: &Profile) -> String {
-    format!(
-        "http://{}:{}/boot/{}",
-        settings.server_ip, settings.http_port, profile.id
-    )
+    let base = format!("http://{}:{}/boot/{}", settings.server_host(), settings.http_port, profile.id);
+    match &settings.boot_token {
+        Some(token) => format!("{base}/.bootah/{token}"),
+        None => base,
+    }
 }
 pub(crate) fn render_arguments(profile: &Profile, settings: &Settings) -> String {
     let base = http_root(settings, profile);
-    let http = format!("http://{}:{}", settings.server_ip, settings.http_port);
-    profile
+    let http = format!("http://{}:{}", settings.server_host(), settings.http_port);
+    let mut arguments = profile
         .arguments
         .replace("{base}", &base)
         .replace("{http}", &http)
-        .replace("{server}", &settings.server_ip.to_string())
+        .replace("{server}", &settings.server_host())
         .replace("{http_port}", &settings.http_port.to_string())
         .replace("{profile}", &profile.id)
         .replace(
@@ -336,18 +320,30 @@ pub(crate) fn render_arguments(profile: &Profile, settings: &Settings) -> String
                 .flatten()
                 .unwrap_or(10809)
                 .to_string(),
-        )
+        );
+    if (settings.prefer_ipv6 || settings.server_ip.is_unspecified())
+        && settings.server_ipv6.is_some()
+        && (arguments.contains("inst.stage2=") || arguments.contains("inst.repo="))
+    {
+        arguments = arguments.split_whitespace().map(|word| {
+            if word == "ip=dhcp" { "ip=auto6" } else { word }
+        }).collect::<Vec<_>>().join(" ");
+    }
+    arguments = arguments.replace(&format!("bootah.server={}", settings.server_host()),
+        &format!("bootah.server={}", settings.server_address()));
+    arguments
 }
 pub fn ipxe(profile: &Profile, settings: &Settings, auto: Option<&AutoConfig>) -> String {
     if crate::signed_ipxe::enabled(profile) { return crate::signed_ipxe::script(profile, settings, auto); }
     let base = if settings.boot_transport == "tftp" {
-        format!("tftp://{}", settings.server_ip)
+        format!("tftp://{}", settings.server_host())
     } else {
         http_root(settings, profile)
     };
     let arguments = crate::automation::arguments(profile, settings, auto);
     match profile.kind.as_str() {
         "solaris" => crate::solaris::ipxe(profile, settings),
+        "windows-nt5-pe" => format!("#!ipxe\niseq ${{platform}} pcbios || exit 1\nsanboot --drive 0xe0 {}/media.iso\n", http_root(settings, profile)),
         "windows-pe-iso" => format!(
             "#!ipxe\nsanboot {}/media.iso\n",
             http_root(settings, profile)
@@ -480,6 +476,14 @@ pub fn virtual_file(
     settings: &Settings,
     auto: Option<&AutoConfig>,
 ) -> Option<Vec<u8>> {
+    if name.trim_start_matches('/') == "autoexec.ipxe"
+        && profile.boot_files.values().any(|file| file.starts_with("ipxe-") || file.starts_with("snponly-"))
+    {
+        let configure = if settings.prefer_ipv6 || settings.server_ip.is_unspecified() {
+            "ifconf --configurator ipv6"
+        } else { "dhcp" };
+        return Some(format!("#!ipxe\n{configure}\nchain {}/boot.ipxe\n", http_root(settings, profile)).into_bytes());
+    }
     if name == "bootah-obp.bin" && crate::sparc_obp::enabled(profile) {
         return Some(crate::sparc_obp::LOADER.to_vec());
     }

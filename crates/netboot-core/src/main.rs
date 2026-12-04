@@ -1,58 +1,6 @@
-mod aosc_compat;
-mod archive;
-mod automation;
-mod binl;
-mod boot;
-mod boot_options;
-mod bootparams;
-mod casper_compat;
-mod casper_nfs;
-mod debian_compat;
-mod dhcp;
-mod efi;
-mod fedora_compat;
-mod initramfs;
-mod i18n;
-mod last;
-mod linux_compat;
-mod linux_fallback;
-mod linux_media;
-mod media;
-mod alpha_srm;
-mod sparc_obp;
-mod media_source;
-mod model;
-mod mop;
-mod native_uefi;
-mod signed_ipxe;
-mod secure_boot;
-mod nbd;
-mod netbsd;
-mod freebsd;
-mod openbsd;
-mod network;
-mod neighbors;
-mod nfs;
-mod nfs2;
-mod ods;
-mod privilege;
-mod permissions;
-#[cfg(target_os = "macos")]
-mod macos_privilege;
-#[cfg(target_os = "macos")]
-mod macos_elevation;
+include!("modules.rs");
 mod diagnostics;
-mod raw;
-mod smb1;
-mod smb2;
-mod solaris;
-mod system_identity;
-mod tftp;
 mod tui;
-mod ufs;
-mod uos_live;
-mod web;
-mod windows;
 use model::*;
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -121,6 +69,16 @@ async fn start() -> Result<(), String> {
         return diagnostics::export(&path, &level, args.iter().any(|a| a == "--include-private"));
     }
     let state = Store::open(path)?;
+    #[cfg(target_os = "android")]
+    if args.iter().any(|arg| arg == "--android-app") {
+        let mut store = state.lock().unwrap();
+        let port = &mut store.config.settings.tftp_port;
+        if unsafe { libc::geteuid() } == 0 {
+            *port = 69;
+        } else if *port == 69 {
+            *port = 1069;
+        }
+    }
     if args.iter().any(|a| a == "--init") {
         state.lock().unwrap().save()?;
         return Ok(());

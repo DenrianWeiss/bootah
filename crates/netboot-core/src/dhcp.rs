@@ -355,6 +355,8 @@ pub fn reply(state: &Shared, req: &Request<'_>, boot_port: bool) -> Option<Reply
                 } else {
                     String::new()
                 }
+            } else if req.ipxe && p.kind == "windows-nt5-pe" && firmware != "x86-bios" {
+                String::new()
             } else if req.ipxe && crate::native_uefi::enabled(p) {
                 String::new()
             } else if req.ipxe && settings.boot_transport == "tftp" {
@@ -588,7 +590,10 @@ pub async fn run(state: Shared, socket: UdpSocket, boot_port: bool) -> Result<()
         };
         let destination = response.destination(&req, peer, nonstandard);
         if let Err(e) = socket.send_to(&response.bytes, destination).await {
-            state.lock().unwrap().event(&req.mac, "DHCP", e.to_string());
+            let mut store = state.lock().unwrap();
+            let server = store.config.settings.server_ip;
+            let protocol = if response.boot_service { "PXE" } else { "DHCP" };
+            store.event(&req.mac, protocol, format!("UDP send to {destination} (server {server}): {e}"));
         }
     }
 }

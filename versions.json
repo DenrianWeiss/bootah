@@ -1,8 +1,26 @@
 {
-  "core": {"display": "0.2.3", "build": 5},
-  "tui": {"display": "0.2.3", "build": 5},
-  "windows": {"display": "0.2.3", "build": 5},
-  "linux": {"display": "0.2.3", "build": 5},
-  "macos": {"display": "0.2.3", "build": 5},
-  "android": {"display": "0.2.3", "build": 5}
+  "core": {
+    "display": "1.1",
+    "build": 2
+  },
+  "tui": {
+    "display": "1.0",
+    "build": 1
+  },
+  "windows": {
+    "display": "1.0",
+    "build": 1
+  },
+  "linux": {
+    "display": "1.0",
+    "build": 1
+  },
+  "macos": {
+    "display": "1.0",
+    "build": 1
+  },
+  "android": {
+    "display": "1.0",
+    "build": 1
+  }
 }

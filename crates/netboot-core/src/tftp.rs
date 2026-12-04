@@ -1,7 +1,7 @@
 use crate::{boot, model::*};
 use std::{
     io::{BufReader, Cursor, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
@@ -40,7 +40,8 @@ pub struct Session {
     pending: Vec<Vec<u8>>,
 }
 impl Session {
-    pub fn begin(state: &Shared, request: &[u8], ip: Ipv4Addr) -> Result<Self, Vec<u8>> {
+    pub fn begin(state: &Shared, request: &[u8], ip: impl Into<IpAddr>) -> Result<Self, Vec<u8>> {
+        let ip = ip.into();
         let writing = request.get(..2) == Some(&[0, 2]);
         if !writing && request.get(..2) != Some(&[0, 1]) {
             return Err(error(4, "Read or write request required"));
@@ -57,10 +58,18 @@ impl Session {
         {
             return Err(error(4, "Octet mode required"));
         }
+        let mut parts = parts;
+        let mut boot_token = None;
+        if let Some((token, file)) = crate::ipv6::token_path(parts[0]) {
+            crate::ipv6::claim(&mut state.lock().unwrap(), token, ip, None)
+                .map_err(|_| error(2, "Invalid IPv6 boot token"))?;
+            boot_token = Some(token.to_string());
+            parts[0] = file;
+        }
         let (profile, settings, auto, ris_answer) = {
             let s = state.lock().unwrap();
-            let profile = s.profile_for(ip);
-            let device_id = s.device_for(ip).map(|d| d.id.as_str());
+            let profile = s.profile_for_address(ip);
+            let device_id = s.device_for_address(ip).map(|d| d.id.as_str());
             let auto = profile
                 .as_ref()
                 .and_then(|p| crate::automation::effective(&s.config, p, device_id))
@@ -69,16 +78,16 @@ impl Session {
                 .as_ref()
                 .filter(|a| a.method == "winnt-sif")
                 .map(|a| std::fs::read(crate::automation::file(&s, &a.token)));
-            (profile, s.config.settings.clone(), auto, ris_answer)
+            ({profile}, { let mut settings = s.config.settings.for_client(ip); settings.boot_token = boot_token; settings }, auto, ris_answer)
         };
         let mut upload = None;
         let (reader, size): (Box<dyn Read + Send>, u64) = if writing {
             let store = state.lock().unwrap();
             let device = store
-                .device_for(ip)
+                .device_for_address(ip)
                 .ok_or_else(|| error(2, "Unknown device"))?;
             let key = if device.mac.is_empty() {
-                ip.to_string()
+                ip.to_string().replace(':', "-")
             } else {
                 device.mac.replace(':', "-")
             };
@@ -166,7 +175,7 @@ impl Session {
                 profile.architecture.as_str(),
                 "sparc" | "sparc32" | "sparc64"
             ) && (!crate::sparc_obp::enabled(&profile)
-                || (hex.eq_ignore_ascii_case(&format!("{:08X}", u32::from(ip)))
+                || (hex.eq_ignore_ascii_case(&match ip { IpAddr::V4(ip) => format!("{:08X}", u32::from(ip)), _ => String::new() })
                     && !requested.contains('/')))
                 && hex.len() == 8
                 && hex.chars().all(|c| c.is_ascii_hexdigit())
@@ -201,7 +210,7 @@ impl Session {
             } else {
                 let file = crate::media_source::open(
                     &profile.root,
-                    crate::native_uefi::resource_name(&profile, name),
+                    crate::native_uefi::resource_name(&profile, name, &settings),
                 )
                 .or_else(|err| {
                     if profile.kind != "windows-ris" {
@@ -447,13 +456,15 @@ pub enum Ack {
     Done,
 }
 async fn transfer(state: Shared, request: Vec<u8>, peer: SocketAddr) -> Result<(), String> {
-    let bind = state.lock().unwrap().config.settings.bind_ip;
-    let socket = UdpSocket::bind((bind, 0))
+    let settings = state.lock().unwrap().config.settings.clone();
+    let bind = match peer {
+        SocketAddr::V4(_) => SocketAddr::from((settings.bind_ip, 0)),
+        SocketAddr::V6(peer) => std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, peer.scope_id()).into(),
+    };
+    let socket = crate::ipv6::udp(bind)
         .await
         .map_err(|e| e.to_string())?;
-    let IpAddr::V4(ip) = peer.ip() else {
-        return Err("IPv4 required".into());
-    };
+    let ip = peer.ip();
     let mut session = match Session::begin(&state, &request, ip) {
         Ok(s) => s,
         Err(packet) => {

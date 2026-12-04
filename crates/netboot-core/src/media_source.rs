@@ -45,6 +45,69 @@ pub(crate) fn valid(name: &str) -> bool {
             .split('/')
             .all(|p| !p.is_empty() && p != "." && p != ".." && !p.starts_with(".bootah-"))
 }
+pub(crate) fn el_torito_catalog(source: &Path) -> Result<Option<Vec<(u8, u32)>>, String> {
+    let mut file = fs::File::open(source).map_err(err)?;
+    let mut descriptor = [0u8; 2048];
+    let mut sector = None;
+    for lba in 17..64u64 {
+        file.seek(SeekFrom::Start(lba * 2048)).map_err(err)?;
+        file.read_exact(&mut descriptor).map_err(err)?;
+        if descriptor[0] == 255 {
+            break;
+        }
+        if descriptor[0] == 0
+            && &descriptor[1..6] == b"CD001"
+            && descriptor[7..39].starts_with(b"EL TORITO SPECIFICATION")
+        {
+            sector = Some(u32::from_le_bytes(descriptor[71..75].try_into().unwrap()));
+            break;
+        }
+    }
+    let Some(sector) = sector else {
+        return Ok(None);
+    };
+    let mut data = [0u8; 2048];
+    file.seek(SeekFrom::Start(u64::from(sector) * 2048))
+        .map_err(err)?;
+    file.read_exact(&mut data).map_err(err)?;
+    if data[0] != 1
+        || data[30..32] != [0x55, 0xaa]
+        || data[..32]
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
+            .sum::<u32>()
+            & 0xffff
+            != 0
+    {
+        return Err("Invalid El Torito boot catalog".into());
+    }
+    let mut platform = data[1];
+    let mut remaining = 1usize;
+    let mut out = Vec::new();
+    for record in data[32..].chunks_exact(32).take(63) {
+        if record[0] == 0x90 || record[0] == 0x91 {
+            platform = record[1];
+            remaining = u16::from_le_bytes([record[2], record[3]]) as usize;
+            continue;
+        }
+        if remaining == 0 {
+            continue;
+        }
+        remaining -= 1;
+        if record[0] == 0x88 && record[1] == 0 && matches!(platform, 0 | 0xef) {
+            let lba = u32::from_le_bytes(record[8..12].try_into().unwrap());
+            if lba == 0 {
+                return Err("El Torito boot image has no extent".into());
+            }
+            out.push((platform, lba));
+        }
+    }
+    if out.is_empty() {
+        return Err("No supported BIOS/EFI El Torito boot entry".into());
+    }
+    Ok(Some(out))
+}
+
 pub fn sanitize(name: &str) -> Result<String, String> {
     let name = name
         .split('/')
@@ -271,7 +334,18 @@ impl Image {
                 )
                 .map_err(err)?
             } else {
-                String::from_utf8(raw.to_vec()).map_err(err)?
+                // Some legacy discs use an unspecified OEM code page. Keep the
+                // original bytes addressable without guessing the disc language.
+                match std::str::from_utf8(raw) {
+                    Ok(name) => name.to_owned(),
+                    Err(_) => raw.iter().map(|&byte| {
+                        if byte.is_ascii() && byte != b'%' {
+                            char::from(byte).to_string()
+                        } else {
+                            format!("%{byte:02X}")
+                        }
+                    }).collect(),
+                }
             };
             if let Some((base, version)) = name.rsplit_once(';') {
                 if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) {
@@ -367,6 +441,10 @@ impl Image {
         }
         Ok(())
     }
+    pub(crate) fn is_plain_iso9660(&self) -> bool {
+        self.filesystem == "iso9660" && self.fallback_reason.is_none()
+    }
+
     pub fn entries(&self) -> &BTreeMap<String, Entry> {
         &self.entries
     }
@@ -681,6 +759,19 @@ pub fn alias(root: &Path, from: &str, to: &str) -> Result<(), String> {
     )
     .map_err(err)
 }
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn source_path(root: &Path) -> Result<PathBuf, String> {
+    // Read the recorded path without reopening the source, which may be missing.
+    #[derive(Deserialize)]
+    struct Source {
+        source: PathBuf,
+    }
+    let bytes = fs::read(root.join(".bootah-media.json")).map_err(err)?;
+    serde_json::from_slice::<Source>(&bytes)
+        .map(|manifest| manifest.source)
+        .map_err(err)
+}
+
 fn registered(root: &Path) -> Result<std::sync::Arc<Image>, String> {
     use std::sync::{Arc, Mutex, OnceLock};
     type Cached = (u64, std::time::SystemTime, Arc<Image>);

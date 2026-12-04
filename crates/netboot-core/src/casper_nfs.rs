@@ -1,111 +1,19 @@
-use std::{
-    fs,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::path::Path;
 
 #[derive(Default)]
 struct Capabilities {
     script: bool,
     mount: bool,
     modules: std::collections::BTreeMap<String, u8>,
-    total: u64,
 }
 
-pub fn supported(original: &Path, cache: &Path) -> Result<bool, String> {
-    let mut input = BufReader::new(fs::File::open(original).map_err(|e| e.to_string())?);
-    let mut capabilities = Capabilities::default();
-    for _ in 0..64 {
-        let mut byte = [0];
-        while input.read(&mut byte).map_err(|e| e.to_string())? == 1 && byte[0] == 0 {}
-        let offset = input
-            .stream_position()
-            .map_err(|e| e.to_string())?
-            .saturating_sub(1);
-        input
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| e.to_string())?;
-        let mut magic = [0; 6];
-        if input.read_exact(&mut magic).is_err() {
-            break;
-        }
-        input
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| e.to_string())?;
-        if matches!(&magic, b"070701" | b"070702") {
-            if !inspect(&mut input, &mut capabilities)? {
-                return Ok(false);
-            }
-            continue;
-        }
-        if magic[..4] != [0x28, 0xb5, 0x2f, 0xfd] && magic[..3] != [0x1f, 0x8b, 8] {
-            return Ok(false);
-        }
-        let compressed = cache.join("nfs-inspect.archive");
-        std::io::copy(
-            &mut input,
-            &mut fs::File::create(&compressed).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        let result = inspect(
-            &mut crate::archive::decoded(&compressed)?,
-            &mut capabilities,
-        );
-        let _ = fs::remove_file(compressed);
-        if !result? {
-            return Ok(false);
-        }
-        break;
-    }
-    Ok(
-        capabilities.script
-            && capabilities.mount
-            && capabilities.modules.values().any(|v| *v == 15),
-    )
-}
-
-fn inspect(input: &mut impl Read, caps: &mut Capabilities) -> Result<bool, String> {
-    for _ in 0..100_000 {
-        let mut h = [0; 110];
-        input.read_exact(&mut h).map_err(|e| e.to_string())?;
-        if !matches!(&h[..6], b"070701" | b"070702") {
-            return Ok(false);
-        }
-        let field = |a, b| {
-            u64::from_str_radix(std::str::from_utf8(&h[a..b]).unwrap_or(""), 16)
-                .map_err(|e| e.to_string())
-        };
-        let size = field(54, 62)?;
-        let n = field(94, 102)?;
-        caps.total = caps
-            .total
-            .checked_add(size)
-            .ok_or("Casper archive overflow")?;
-        if n == 0 || n > 8192 || caps.total > 2 * 1024 * 1024 * 1024 {
-            return Ok(false);
-        }
-        let mut name = vec![0; n as usize];
-        input.read_exact(&mut name).map_err(|e| e.to_string())?;
-        let name = std::str::from_utf8(&name[..name.len() - 1])
-            .map_err(|e| e.to_string())?
-            .trim_start_matches("./");
-        if name == "TRAILER!!!" {
-            std::io::copy(
-                &mut input.take((4 - (110 + n) % 4) % 4),
-                &mut std::io::sink(),
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(true);
-        }
-        std::io::copy(
-            &mut input.take((4 - (110 + n) % 4) % 4),
-            &mut std::io::sink(),
-        )
-        .map_err(|e| e.to_string())?;
+pub fn supported(original: &Path) -> Result<bool, String> {
+    let mut caps = Capabilities::default();
+    let valid = crate::archive::visit_initrd(original, |name, mode, size, _| {
         caps.mount |= matches!(
             name,
             "usr/bin/nfsmount" | "bin/nfsmount" | "sbin/nfsmount" | "usr/sbin/nfsmount"
-        ) && field(14, 22)? & 0o111 != 0;
+        ) && mode & 0o111 != 0;
         if let Some((version, path)) = name
             .strip_prefix("usr/lib/modules/")
             .or_else(|| name.strip_prefix("lib/modules/"))
@@ -126,18 +34,10 @@ fn inspect(input: &mut impl Read, caps: &mut Capabilities) -> Result<bool, Strin
             *caps.modules.entry(version.into()).or_default() |= bit;
         }
         if name == "scripts/casper" {
-            let mode = field(14, 22)?;
             caps.script = size > 0 && mode & 0o170000 == 0o100000 && mode & 0o444 != 0;
         }
-        if std::io::copy(&mut input.take(size), &mut std::io::sink()).map_err(|e| e.to_string())?
-            != size
-        {
-            return Ok(false);
-        }
-        std::io::copy(&mut input.take((4 - size % 4) % 4), &mut std::io::sink())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(false)
+    })?;
+    Ok(valid && caps.script && caps.mount && caps.modules.values().any(|v| *v == 15))
 }
 
 pub fn arguments(arguments: &str) -> Option<String> {
@@ -170,9 +70,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bootah-casper-nfs-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let entry = |out: &mut Vec<u8>, name: &str, data: &[u8]| {
-            let mode = if name == "scripts/casper" { 0o100644 } else { 0o100755 };
-            crate::initramfs::entry(out, name, mode, data.len() as u32, &mut &data[..])
-                .unwrap();
+            let mode = if name == "scripts/casper" {
+                0o100644
+            } else {
+                0o100755
+            };
+            crate::initramfs::entry(out, name, mode, data.len() as u32, &mut &data[..]).unwrap();
         };
         for matching in [false, true] {
             let mut early = Vec::new();
@@ -208,7 +111,7 @@ mod tests {
             gzip.write_all(&payload).unwrap();
             let original = root.join("initrd");
             std::fs::write(&original, gzip.finish().unwrap()).unwrap();
-            assert_eq!(super::supported(&original, &root).unwrap(), matching);
+            assert_eq!(super::supported(&original).unwrap(), matching);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

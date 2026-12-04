@@ -386,15 +386,13 @@ pub(crate) async fn portmapper_assigned(
         .parse::<std::net::SocketAddr>()
         .map_err(|e| e.to_string())?
         .port();
-    let address: std::net::SocketAddrV4 = bind
-        .parse()
-        .map_err(|e: std::net::AddrParseError| e.to_string())?;
-    let udp = crate::privilege::udp((*address.ip(), address.port())).await?;
-    let tcp = crate::privilege::tcp((*address.ip(), address.port())).await?;
+    let address: std::net::SocketAddr = bind.parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+    let udp = crate::privilege::udp(address).await?;
+    let tcp = crate::privilege::tcp(address).await?;
     let sender = std::sync::Arc::new(udp.into_std().map_err(|e| e.to_string())?);
     let udp = tokio::net::UdpSocket::from_std(sender.try_clone().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    if let Some(state) = &state {
+    if let Some(state) = &state && address.is_ipv4() {
         state.lock().map_err(|e| e.to_string())?.portmap_sender = std::sync::Arc::downgrade(&sender);
     }
     let tcp_state = state.clone();
@@ -521,13 +519,18 @@ pub async fn start(
     let Some(port) = configured_port_for(config)? else {
         return Ok(Vec::new());
     };
-    let bind = config.settings.bind_ip;
-    let public = crate::privilege::tcp((bind, port)).await?;
-    let maps = if let Some(map_port) = configured_override("BOOTAH_PORTMAP_PORT", Some(111))? {
-        Some(portmapper_assigned(&format!("{bind}:{map_port}"), port, Some(state.clone())).await?)
-    } else {
-        None
-    };
+    let addresses = crate::ipv6::listen_addresses(&config.settings, port);
+    let mut listeners = Vec::new();
+    for address in addresses { listeners.push(crate::privilege::tcp(address).await?); }
+    let mut maps = Vec::new();
+    if let Some(map_port) = configured_override("BOOTAH_PORTMAP_PORT", Some(111))? {
+        for address in crate::ipv6::listen_addresses(&config.settings, map_port) {
+            match portmapper_assigned(&address.to_string(), port, Some(state.clone())).await {
+                Ok(handles) => maps.extend(handles),
+                Err(error) => { for handle in maps { handle.abort(); } return Err(error); }
+            }
+        }
+    }
     struct Cleanup(Vec<tokio::task::JoinHandle<()>>);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -536,18 +539,21 @@ pub async fn start(
             }
         }
     }
-    let mut cleanup = Cleanup(maps.unwrap_or_default());
-    cleanup
-        .0
-        .extend(crate::nfs2::start(state.clone(), port).await?);
+    let mut cleanup = Cleanup(maps);
+    if !config.settings.server_ip.is_unspecified() {
+        cleanup.0.extend(crate::nfs2::start(state.clone(), port).await?);
+    }
+    for public in listeners {
+    let state = state.clone();
+    let backends = backends.clone();
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
                 accepted=public.accept()=>{
                     let Ok((mut client,peer))=accepted else {break};
-                    let std::net::IpAddr::V4(ip)=peer.ip() else {continue};
-                    let assignment=|ip:Ipv4Addr|state.lock().ok()?.profile_for(ip).filter(eligible).map(|p|(p.id,p.root));
+                    let ip=peer.ip();
+                    let assignment=|ip:std::net::IpAddr|state.lock().ok()?.profile_for_address(ip).filter(eligible).map(|p|(p.id,p.root));
                     let Some(key)=assignment(ip) else {continue};
                     let Some(backend_port)=backends.lock().unwrap().get(&key).copied() else {continue};
                     let state=state.clone();
@@ -578,7 +584,7 @@ pub async fn start(
                         };
                         let revoked = async {
                             loop {
-                                let selected=state.lock().ok().and_then(|s|s.profile_for(ip)).filter(eligible).map(|p|(p.id,p.root));
+                                let selected=state.lock().ok().and_then(|s|s.profile_for_address(ip)).filter(eligible).map(|p|(p.id,p.root));
                                 if selected.as_ref()!=Some(&key){break}
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                             }
@@ -594,9 +600,9 @@ pub async fn start(
             }
         }
     });
-    let mut handles = std::mem::take(&mut cleanup.0);
-    handles.push(task);
-    Ok(handles)
+    cleanup.0.push(task);
+    }
+    Ok(std::mem::take(&mut cleanup.0))
 }
 
 // Reuse the same NFSv3 implementation for native loaders that speak UDP.
